@@ -21,33 +21,31 @@
 程式：`index.html` `igPostFitRect()`／`composeIgPostImage()`／
 `renderPdfPageIgPostBlob()`；測試：`test_share_branch.js`（contain-fit 四個 case）。
 
-## 連結／下載（同日補充：圖入面自帶入口）
+## 連結／下載（同日補充，後來簡化）
 
-IG 貼文 caption 嘅連結撳唔到，Story link sticker 又唔可以經 API 加，
-所以 IG POST 圖底部加咗專用橫帶（210px，喺通告頁下面，唔蓋任何內容）：
+IG 貼文 caption 嘅連結撳唔到，Story link sticker 又唔可以經 API 加。
+曾經加過 QR 橫帶（指去通告專屬頁），後來用戶裁定唔使：
 
-- 右邊 **QR Code（170px）指去通告專屬頁**（`noticeQrUrlFor` 深鏈 `?n=`），
-  睇圖嘅人掃一掃就睇到標題／截止／對象／費用，再開附件；
-  唔係 PDF 直連 —— 圖本身已經係整張通告頁，再指去 PDF 等於重複；
-- 左邊印落款＋「掃描 QR Code 睇通告詳情」；
-- QR 畫唔到就改印「詳情連結見 Caption」；
-- PDF 區加咗「複製 Caption」（三行文案＋詳情連結，可貼 caption 或第一個留言）。
+- 圖本身就係通告正體，睇嘅人放大同轉發已經足夠；
+- 圖由 IG 轉發出去就夠，唔使賣廣告 —— 頁底落款一齊拆走。
 
-其他渠道（已存在，唔使新做）：分享面板「複製連結」→ 手動發 Story 貼
-link sticker；「📄 合併成一份 PDF」下載原通告合併版；海報版本身已有 QR。
+而家 PDF 圖（原版／POST／Story／全部版數／合併 PDF）全部都係**通告原頁**，
+唔印 QR、唔印落款、唔加任何覆蓋。PDF 區保留「複製 Caption」
+（三行文案＋詳情連結，可貼 caption 或第一個留言）同「複製連結」
+（手動發 Story 貼 link sticker）。
 
 ## Story 9:16 整頁版（同日補充）
 
 「📱 Story 版（9:16）」：整張通告頁放進 1080×1920，避開 IG 介面安全區
-（頂 250 頭像列／底 360 回覆欄，同海報 Story 版一致），QR 橫帶停喺
-回覆欄上面。檔名加 `-story`。
+（頂 250 頭像列／底 360 回覆欄，同海報 Story 版一致），通告頁用盡
+安全區（926×1310）。檔名加 `-story`。POST 版（4:5）同樣淨係原頁。
 
 IG 實際限制（睇嘅人嗰邊）：
 
 - Story／帖文都**冇「下載」掣**，睇嘅人只可以截圖（唔會通知發佈者）、
   轉發（帖文 → 分享去 Story；Story → DM 轉發）、收藏（帖文）；
 - 密字通告用 **POST 比較方便睇**（可以碌大逐段睇），Story 會自動跳版、
-  字細，適合做提醒／導去 POST 或掃 QR；
+  字細，適合做提醒；
 - 多版通告：POST 用 carousel 逐版碌，Story 就逐張連續發。
 
 ## 點解唔喺 Vercel 轉（會爆，唔係流量問題）

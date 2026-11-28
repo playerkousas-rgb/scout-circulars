@@ -513,24 +513,13 @@ const click = (w, el) => el.dispatchEvent(new w.MouseEvent('click', { bubbles: t
     ok(exact.x === 0 && exact.y === 0 && exact.w === 1080 && exact.h === 1350,
        '本身就係 4:5：原尺寸唔縮');
     ok(w.eval('igPostFitRect')(0, 0, 1080, 1350).w === 1080, '空尺寸唔爆（回全幅）');
-    // IG POST 底部 QR 橫帶（2026-11-28）：IG caption 連結撳唔到，圖入面自帶入口
+    // IG POST 版面（2026-11-28）：唔使 QR、唔使橫帶、唔使落款 —— 淨係通告原頁
     const lay = w.eval('igPostLayout')(1240, 1754);
-    ok(lay.W === 1080 && lay.H === 1350 && lay.bandY === 1140 && lay.bandH === 210,
-       'IG POST 版面：1080×1350，底部橫帶 210px：' + JSON.stringify({ bandY: lay.bandY, bandH: lay.bandH }));
-    ok(lay.page.y + lay.page.h <= lay.bandY && lay.page.w <= 1080,
-       '通告頁完全喺橫帶上面，唔蓋 QR 區：' + JSON.stringify(lay.page));
-    ok(lay.qr.size === 170 && lay.qr.x + lay.qr.size <= 1080 && lay.qr.y >= lay.bandY && lay.qr.y + lay.qr.size <= 1350,
-       'QR 170px 完全喺橫帶入面（右邊）：' + JSON.stringify(lay.qr));
-    ok(lay.textMaxW > 600 && lay.textX === 60, '橫帶左邊文字區夠闊（落款＋掃描指引）');
-    ok(html.includes('drawPosterQr') && html.includes('掃描 QR Code 睇通告詳情'),
-       'IG POST 圖印 QR Code 指去通告專屬頁（睇詳情再開附件，唔係 PDF 直連）');
-    {
-      const qrUrl = w.eval('noticeQrUrlFor')({ source_site: '筲箕灣區', pdf_url: PDF_B });
-      ok(/^https:\/\/example\.org\/\?n=[a-f0-9]{16}$/.test(qrUrl),
-         'QR 連結係專屬頁深鏈 ?n=<16hex>（短，IG 壓縮後仲掃得返）：' + qrUrl);
-      ok(qrUrl === w.eval('noticeLinkFor')({ source_site: '筲箕灣區', pdf_url: PDF_B }),
-         'QR 連結同「複製連結」深鏈同源（Story sticker 著陸同一張通告）');
-    }
+    ok(lay.W === 1080 && lay.H === 1350 && lay.bandH === 0 && lay.showBand === false,
+       'IG POST 版面：1080×1350，冇橫帶：' + JSON.stringify({ bandY: lay.bandY, bandH: lay.bandH }));
+    ok(lay.page.w === 954 && lay.page.h === 1350 && lay.page.x === 63 && lay.page.y === 0,
+       'IG POST 通告頁用盡 4:5（A4 直向）：' + JSON.stringify(lay.page));
+    ok(!html.includes('掃描 QR Code 睇通告詳情'), 'PDF 圖唔印 QR 指引（已移除）');
     ok(!!sheet.querySelector('[data-act="copy-caption"]'), 'PDF 區都有「複製 Caption」（可複製詳情連結）');
     // Story 9:16 版（2026-11-28）：避開頭像列（頂 250）同回覆欄（底 360）
     ok(!!sheet.querySelector('[data-act="pdf-story"]'), '分享面板有「Story 版」掣');
@@ -691,13 +680,9 @@ const click = (w, el) => el.dispatchEvent(new w.MouseEvent('click', { bubbles: t
     domP.window.close();
   }
 
-  // ── PDF 落款：只印分享文案嗰句，黑字、半號、唔加底色條 ──
-  const footer = w.eval('pdfImageFooter({source_site:"筲箕灣區",title:"童軍技能訓練班",pdf_url:"' + PDF_B + '",url:"' + PDF_B + '"},2,3)');
-  ok(footer.credit === '---經 通告圖書館 v5.11 整理 @noscout.system',
-     '落款只得分享文案嗰句（連開頭 ---）：' + footer.credit);
-  ok(!footer.linkLine && !footer.page && !footer.title,
-     '唔再印深鏈、版數、標題');
-  ok(html.includes('composePdfImage(cv, item, num, pdfDoc.numPages'), 'renderPdfPage 真係用 composePdfImage 落款');
+  // ── PDF 圖唔印落款（用戶 2026-11-28：圖由 IG 轉發就夠，唔使賣廣告）──
+  ok(w.eval('typeof pdfImageFooter') === 'undefined', 'pdfImageFooter 已移除（唔再印落款）');
+  ok(html.includes('composePdfImage(cv)'), 'renderPdfPage 用通告原頁（唔加任何覆蓋）');
   // ── PDF 內文本機生圖：全部版數一次過出（2026-09-23）──
   ok(html.includes('data-act="pdf-all"'), '有「💾 全部版數」掣');
   ok(html.includes('async function renderAllPdfPages'), '有 renderAllPdfPages：一次過出齊所有版');
@@ -705,22 +690,15 @@ const click = (w, el) => el.dispatchEvent(new w.MouseEvent('click', { bubbles: t
      '全部版數支援 File System Access（揀資料夾一次寫入）');
   ok(/await new Promise\(\(r\) => setTimeout\(r, 320\)\);\s*\/\/ 畀瀏覽器逐張落載/.test(html),
      '唔支援資料夾時逐張下載（320ms 間隔，唔會互相取消）');
-  ok(html.includes('每張圖底部都印住圖書館落款'), '提示講明每版都有落款');
-  ok(/oldCredit \/ 2/.test(html.slice(html.indexOf('function composePdfImage'), html.indexOf('function composePdfImage') + 1600)),
-     '落款字級用而家廣告主字嘅一半');
-  ok(!html.slice(html.indexOf('function composePdfImage'), html.indexOf('function composePdfImage') + 1600).includes('#0d1626'),
-     '唔再加深藍底色條');
-  ok(html.includes("ctx.fillStyle = '#000000'"), '落款用黑字印喺白底通告上');
-  ok(!/pdfImageFooter\(item, pageNum, pageCount\)[\s\S]{0,400}badgeImg\.width/.test(
-       html.slice(html.indexOf('function composePdfImage'), html.indexOf('function composePdfImage') + 2600)),
-     '精簡落款唔再畫區徽大格（純文字，唔搶通告版面）');
+  ok(!html.includes('每張圖底部都印住圖書館落款'), '提示唔再講落款（已移除）');
+  ok(!html.slice(html.indexOf('function composePdfImage'), html.indexOf('function composePdfImage') + 800).includes('fillText'),
+     '通告原頁唔印任何文字（唔賣廣告）');
   {
-    // jsdom 嘅假 canvas 冇 drawImage：落款唔可以因此失去張圖（fail-safe）
+    // 通告原頁原封不動回傳（同一個 canvas，唔複製唔改）
     const fakePage = d.createElement('canvas');
     fakePage.width = 800; fakePage.height = 1100;
-    const fakeItem = { source_site: '筲箕灣區', title: 'x', pdf_url: PDF_B, url: PDF_B };
-    const out = w.eval('composePdfImage')(fakePage, fakeItem, 1, 1, null);
-    ok(out === fakePage, '落款畫唔到（環境唔支援）就原圖照出，唔會冇咗張圖');
+    const out = w.eval('composePdfImage')(fakePage);
+    ok(out === fakePage, 'composePdfImage 原圖照出（唔加落款唔改內容）');
   }
 
   // ── 多版合一 PDF（2026-09-25）──────────────────────────────────
