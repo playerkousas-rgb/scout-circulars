@@ -4104,26 +4104,18 @@
         if (hasQr) {
           try { drawPosterQr(ctx, qrUrl, L.qr.x, L.qr.y, L.qr.size); } catch (_) { hasQr = false; }
         }
-        // 左邊文字：落款＋指引（自動縮字，唔出界）
-        const credit = SHARE_CREDIT;
+        // 左邊文字：只印掃描指引（落款已經喺通告頁底印咗，唔好重複）
         const hint = hasQr ? '掃描 QR Code 睇通告詳情' : '詳情連結見 Caption';
         ctx.textAlign = 'left';
-        ctx.textBaseline = 'alphabetic';
+        ctx.textBaseline = 'middle';
         ctx.fillStyle = '#000000';
-        let size = 30;
-        ctx.font = `400 ${size}px ${POSTER_FONT}`;
-        while (size > 14 && ctx.measureText(credit).width > L.textMaxW) {
-          size -= 1;
-          ctx.font = `400 ${size}px ${POSTER_FONT}`;
-        }
-        ctx.fillText(credit, L.textX, L.bandY + Math.round(L.bandH * 0.42));
-        let hsize = 34;
+        let hsize = 36;
         ctx.font = `700 ${hsize}px ${POSTER_FONT}`;
         while (hsize > 16 && ctx.measureText(hint).width > L.textMaxW) {
           hsize -= 1;
           ctx.font = `700 ${hsize}px ${POSTER_FONT}`;
         }
-        ctx.fillText(hint, L.textX, L.bandY + Math.round(L.bandH * 0.78));
+        ctx.fillText(hint, L.textX, L.bandY + Math.round(L.bandH / 2));
       } catch (_) {
         return pageCanvas;
       }
