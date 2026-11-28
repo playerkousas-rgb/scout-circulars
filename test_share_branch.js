@@ -535,13 +535,14 @@ const click = (w, el) => el.dispatchEvent(new w.MouseEvent('click', { bubbles: t
     // Story 9:16 版（2026-11-28）：避開頭像列（頂 250）同回覆欄（底 360）
     ok(!!sheet.querySelector('[data-act="pdf-story"]'), '分享面板有「Story 版」掣');
     {
+      // 用戶 2026-11-28：Story 唔使 QR，整張通告頁用盡安全區（放大睇＋轉發就夠）
       const s = w.eval('igPostLayout')(1240, 1754, 'story');
-      ok(s.W === 1080 && s.H === 1920 && s.bandY === 1350 && s.bandH === 210,
-         'Story 版面：1080×1920，橫帶停喺回覆欄上面（bandY=1350）：' + JSON.stringify({ bandY: s.bandY }));
-      ok(s.page.y >= 250 && s.page.y + s.page.h <= s.bandY,
+      ok(s.W === 1080 && s.H === 1920 && s.bandH === 0 && s.showBand === false,
+         'Story 版面：1080×1920，冇橫帶冇 QR：' + JSON.stringify({ bandY: s.bandY, bandH: s.bandH }));
+      ok(s.page.y >= 250 && s.page.y + s.page.h <= 1560,
          'Story 通告頁完全喺安全區入面（唔俾頭像列／回覆欄遮）：' + JSON.stringify(s.page));
-      ok(s.qr.y >= s.bandY && s.qr.y + s.qr.size <= 1560,
-         'Story QR 完全喺橫帶入面，唔入回覆欄：' + JSON.stringify(s.qr));
+      ok(s.page.w > 778 && s.page.h > 1100,
+         'Story 通告頁用盡安全區（比有橫帶時大）：' + JSON.stringify(s.page));
     }
   }
   {

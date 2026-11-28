@@ -4066,19 +4066,21 @@
 
     // IG POST／Story 版面：頁區（上）＋橫帶（下）。純函數，方便測試。
     // Story（9:16）要避開 IG 介面安全區（頂 250 頭像列／底 360 回覆欄，
-    // 同海報 Story 版一致）：頁區由 y=250 開始，橫帶底邊停喺 H-360，
-    // 唔好俾介面遮住通告頂／QR。
+    // 同海報 Story 版一致）：頁區由 y=250 開始，底邊停喺 H-360。
+    // 用戶 2026-11-28：Story 唔使 QR —— 整張通告頁貼出嚟，睇嘅人可以放大
+    // 同轉發，已經足夠。所以 Story 版冇橫帶、冇 QR，通告頁用盡安全區
+    //（比有橫帶時大一截）。POST 版保留 QR 橫帶。
     const IG_STORY_SAFE_TOP = 250, IG_STORY_SAFE_BOTTOM = 360;
     function igPostLayout(pw, ph, mode) {
       const story = mode === 'story';
       const W = POSTER_W, H = story ? POSTER_STORY_H : POSTER_H;
-      const bandH = IG_POST_BAND_H;
-      const bandY = story ? (H - IG_STORY_SAFE_BOTTOM - bandH) : (H - bandH);
+      const bandH = story ? 0 : IG_POST_BAND_H;
+      const bandY = story ? (H - IG_STORY_SAFE_BOTTOM) : (H - bandH);
       const pageH = bandY - (story ? IG_STORY_SAFE_TOP : 0);
       const page = igPostFitRect(pw, ph, W, pageH);
       if (story) page.y += IG_STORY_SAFE_TOP;
       const qr = { x: W - POSTER_MX - IG_POST_QR, y: bandY + Math.round((bandH - IG_POST_QR) / 2), size: IG_POST_QR };
-      return { W, H, bandY, bandH, page, qr, textX: POSTER_MX, textMaxW: qr.x - POSTER_MX - 28 };
+      return { W, H, bandY, bandH, page, qr, textX: POSTER_MX, textMaxW: qr.x - POSTER_MX - 28, showBand: !story };
     }
 
     function composeIgPostImage(pageCanvas, item, mode) {
@@ -4094,6 +4096,7 @@
         ctx.fillRect(0, 0, W, H);
         const L = igPostLayout(pageCanvas.width, pageCanvas.height, story ? 'story' : 'feed');
         ctx.drawImage(pageCanvas, L.page.x, L.page.y, L.page.w, L.page.h);
+        if (!L.showBand) return out;  // Story 版：唔用 QR／橫帶，整張通告頁就係全部
         // 橫帶分隔線
         ctx.fillStyle = '#E5E7EB';
         ctx.fillRect(0, L.bandY, W, 2);
