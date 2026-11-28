@@ -1,5 +1,20 @@
 # 香港童軍通告聚合器 v4/v5 骨架
 
+> **2026-11-28 今日 3 張通告 2 張標題錯修復 + IG POST 整頁版：**
+> (1) 港島南區主通告被同區塊附件「家長同意書 及 報名表」偷標題——
+> `core.infer_listing_title` 曾經用 `container.select(title_selector)` 揀晒成個
+> Google Sites 區塊嘅 Drive 連結，generic 標題被濾走之後跌落用附件名；
+> 已修唔偷指向唔同 href 嘅隔壁連結，跌落整段文字抽返「活動名稱」欄位
+> （「漫遊孫中山史蹟徑」）。(2) 深水埗東區 D/04/2026 正確列表標題被 PDF
+> 信頭口號取代——PDF 逐字加倍排版（「深深東東…」）令 substring 對唔上；
+> `enrich.py` 已加逐字加倍收斂比對、尾段檔號（`D/04/2026`）比對變體同口號擋。
+> 兩張已入庫記錄由 `tools/apply_notice_corrections.py` 還原（下一次 scrape run
+> 自動生效）。回歸：`test_titles_2026_11_28.py`。
+> 另外 IG POST「整張通告 PDF 頁」已做：分享面板「轉換內文做圖」多咗
+> 「📸 IG POST 版（4:5）」，純本機 canvas 合成，唔經 Vercel（伺服器轉圖會
+> 重演 2026-09-17 Functions Storage 爆 11.82GB 事故）。決策見
+> [IG-POST-PDF-2026-11-28.md](IG-POST-PDF-2026-11-28.md)。
+
 > **2026-10-27 資料保留更新：** 程式碼保留 history；日常 JSON 改由 `data` 分支單一最新快照提供，
 > 每日備份保留 30 日；Story 圖片改用臨時儲存，不再寫入 Git。
 > main 的 JSON 只作種子／測試用途，不再每日更新。

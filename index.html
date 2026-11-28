@@ -4020,6 +4020,40 @@
       return out;
     }
 
+    // ── IG POST 版（整張 PDF 頁放進 4:5，唔裁唔縮走內容）──────────────────
+    // 用戶意見：IG POST 直接貼整張通告 PDF 頁比海報設計更實用。呢度唔經
+    // Vercel 轉圖（伺服器轉要 PyMuPDF ~110MB bundle，重演 2026-09-17
+    // Functions Storage 爆 11.82GB 事故）——同「轉換內文做圖」一樣，純
+    // 用戶部機 canvas 合成：白底 1080×1350，整頁 contain-fit 置中，
+    // IG feed 唔會裁走頂／底。純函數 igPostFitRect 方便測試。
+    function igPostFitRect(pw, ph, W, H) {
+      pw = Number(pw) || 0; ph = Number(ph) || 0;
+      W = Number(W) || POSTER_W; H = Number(H) || POSTER_H;
+      if (!pw || !ph) return { x: 0, y: 0, w: W, h: H };
+      const scale = Math.min(W / pw, H / ph);
+      const w = Math.max(1, Math.round(pw * scale));
+      const h = Math.max(1, Math.round(ph * scale));
+      return { x: Math.round((W - w) / 2), y: Math.round((H - h) / 2), w, h };
+    }
+
+    function composeIgPostImage(pageCanvas) {
+      const W = POSTER_W, H = POSTER_H;
+      if (!pageCanvas || !pageCanvas.width || !pageCanvas.height) return pageCanvas;
+      const out = document.createElement('canvas');
+      out.width = W; out.height = H;
+      const ctx = out.getContext('2d');
+      if (!ctx) return pageCanvas;
+      try {
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, W, H);
+        const r = igPostFitRect(pageCanvas.width, pageCanvas.height, W, H);
+        ctx.drawImage(pageCanvas, r.x, r.y, r.w, r.h);
+      } catch (_) {
+        return pageCanvas;
+      }
+      return out;
+    }
+
     // ── 每一款嘅背景／裝飾（同 Pillow 各 t_* 函數對應）────────────────────
     const POSTER_KINDS = {
       train(ctx, L, design, phase) {
@@ -4921,9 +4955,10 @@
                 <button type="button" data-act="pdf-next" aria-label="下一版">下一版 ▶</button>
               </div>
               <img alt="通告內容預覽">
-              <p class="share-ig-hint">手機長撳張圖就直接儲存／轉發；多版通告可以㩒上一版／下一版逐版出圖，或者「分享全部版數」／「合併成一份 PDF」一次過出齊。每張圖底部都印住圖書館落款（黑字、半號、冇底色條）：---經 通告圖書館 v5.11 整理 @noscout.system。</p>
+              <p class="share-ig-hint">手機長撳張圖就直接儲存／轉發；多版通告可以㩒上一版／下一版逐版出圖，或者「分享全部版數」／「合併成一份 PDF」一次過出齊。「📸 IG POST 版（4:5）」會將整張通告頁放進 IG 貼文尺寸（唔裁內容），下載後直接貼去 IG POST。每張圖底部都印住圖書館落款（黑字、半號、冇底色條）：---經 通告圖書館 v5.11 整理 @noscout.system。</p>
               <div class="share-ig-actions">
                 <a data-role="pdfdl" download>下載圖片</a>
+                <button type="button" data-act="pdf-igpost" data-role="pdf-igpost" hidden>📸 IG POST 版（4:5）</button>
                 <button type="button" data-act="pdf-all" data-role="pdfall" hidden>💾 全部版數</button>
                 <button type="button" data-act="pdf-merge" data-role="pdfmerge" hidden>📄 合併成一份 PDF</button>
                 <button type="button" data-act="copy-image" data-kind="pdf" data-role="pdfcopy">📋 複製圖片</button>
@@ -4994,6 +5029,7 @@
       let pdfDoc = null;  // pdf.js document（關面板 destroy 釋放記憶體）
       let pdfKey = '';
       let pdfPage = 1;
+      let pdfIgPost = false;  // true = 預覽／下載出 IG POST 4:5 版（整頁 contain-fit）
       let pdfFileBlob = null;  // 合併好嘅多頁 PDF（一次過分享／拖入 WhatsApp 用）
       let pdfFileUrl = null;
 
@@ -5053,6 +5089,16 @@
       async function renderPdfPageBlob(num) {
         const outCv = await renderPdfPageCanvas(num, PDF_PREVIEW_WIDTH);
         return { blob: await canvasBlob(outCv, 'image/png'), name: pdfFileNameFor(num) };
+      }
+
+      // IG POST 版一版：整頁放進 1080×1350 白底（唔裁內容），檔名加 -igpost
+      async function renderPdfPageIgPostBlob(num) {
+        const pageCv = await renderPdfPageCanvas(num, PDF_IMAGE_WIDTH);
+        const outCv = composeIgPostImage(pageCv);
+        return {
+          blob: await canvasBlob(outCv, 'image/png'),
+          name: pdfFileNameFor(num).replace(/\.png$/, '-igpost.png'),
+        };
       }
 
       // 一版 JPEG（PDF 直接嵌入用：DCTDecode 唔使壓縮庫，瀏覽器原生 toBlob 就得）
@@ -5132,8 +5178,12 @@
         // 之後每次畫完圖都 ReferenceError → 預覽被收埋＋誤報「來源站連唔到」。
         const nav = box.querySelector('[data-role="pdfnav"]');
         const total = pdfDoc.numPages;
-        status.textContent = `畫緊第 ${num} 版（共 ${total} 版）…`;
-        const { blob, name } = await renderPdfPageBlob(num);
+        status.textContent = pdfIgPost
+          ? `畫緊 IG POST 版第 ${num} 版（共 ${total} 版）…`
+          : `畫緊第 ${num} 版（共 ${total} 版）…`;
+        const { blob, name } = pdfIgPost
+          ? await renderPdfPageIgPostBlob(num)
+          : await renderPdfPageBlob(num);
         if (pdfImgUrl) { try { URL.revokeObjectURL(pdfImgUrl); } catch (_) {} }
         pdfImgUrl = URL.createObjectURL(blob);
         pdfBlob = blob;
@@ -5148,6 +5198,9 @@
         nav.querySelector('[data-act="pdf-next"]').disabled = num >= total;
         // 多版先出「全部版數」「合併成一份 PDF」「一次過分享全部版數」
         const multi = total > 1;
+        const igPostBtn = box.querySelector('[data-role="pdf-igpost"]');
+        igPostBtn.hidden = false;
+        igPostBtn.textContent = pdfIgPost ? '📄 返去原版' : '📸 IG POST 版（4:5）';
         box.querySelector('[data-role="pdfall"]').hidden = !multi;
         box.querySelector('[data-role="pdfmerge"]').hidden = !multi;
         box.querySelector('[data-role="pdfshare"]').textContent = multi ? '📤 分享此版' : '📤 分享圖片';
@@ -5388,6 +5441,18 @@
           const num = pdfPage + (act === 'pdf-next' ? 1 : -1);
           if (num < 1 || num > pdfDoc.numPages) return;
           try { await renderPdfPage(num); } catch (_) { showToast('呢一版畫唔到，試下其他版。'); }
+          return;
+        }
+        if (act === 'pdf-igpost') {
+          // IG POST 版／原版切換：整頁放進 4:5（唔裁）⇄ 原版 A4 頁。
+          // 純本機 canvas，唔經 Vercel；「全部版數」／合併 PDF 照舊用原版。
+          if (!pdfDoc) return;
+          pdfIgPost = !pdfIgPost;
+          try { await renderPdfPage(pdfPage); }
+          catch (_) {
+            pdfIgPost = !pdfIgPost;
+            showToast('IG POST 版畫唔到，用返原版。');
+          }
           return;
         }
         if (act === 'copy-link') {

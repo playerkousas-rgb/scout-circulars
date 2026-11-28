@@ -496,6 +496,24 @@ const click = (w, el) => el.dispatchEvent(new w.MouseEvent('click', { bubbles: t
     ok(['not_a_pdf', 'upstream_unreachable', 'proxy_unreachable', 'pdfjs_load_failed', 'pdf_invalid', 'x']
          .every((c) => msg(c).startsWith('轉換唔到：')), '失敗提示一律「轉換唔到：」開頭');
   }
+  // ── IG POST 版（整張 PDF 頁放進 4:5，2026-11-28）──
+  // 用戶意見：IG POST 直接貼整張通告頁。純本機 canvas，唔經 Vercel 轉圖。
+  ok(!!sheet.querySelector('[data-act="pdf-igpost"]'), '分享面板有「IG POST 版」掣');
+  ok(html.includes('composeIgPostImage') && html.includes('igPostFitRect'),
+     'IG POST 版經本機 canvas 合成（唔經伺服器）');
+  {
+    const fit = (pw, ph) => w.eval('igPostFitRect')(pw, ph, 1080, 1350);
+    const a4 = fit(1240, 1754);  // A4 直向：按高度縮，左右留白，唔裁
+    ok(a4.w <= 1080 && a4.h <= 1350 && a4.w > 900 && a4.h === 1350 && a4.x > 0 && a4.y === 0,
+       'A4 頁 contain-fit 入 4:5：高度用盡、左右留白、唔裁內容：' + JSON.stringify(a4));
+    const wide = fit(1754, 1240);  // 橫向：按闊度縮，上下留白
+    ok(wide.w === 1080 && wide.h <= 1350 && wide.y > 0 && wide.x === 0,
+       '橫向頁 contain-fit 入 4:5：闊度用盡、上下留白：' + JSON.stringify(wide));
+    const exact = fit(1080, 1350);
+    ok(exact.x === 0 && exact.y === 0 && exact.w === 1080 && exact.h === 1350,
+       '本身就係 4:5：原尺寸唔縮');
+    ok(w.eval('igPostFitRect')(0, 0, 1080, 1350).w === 1080, '空尺寸唔爆（回全幅）');
+  }
   {
     const domP = boot();
     const wP = domP.window, dP = wP.document;
