@@ -513,6 +513,18 @@ const click = (w, el) => el.dispatchEvent(new w.MouseEvent('click', { bubbles: t
     ok(exact.x === 0 && exact.y === 0 && exact.w === 1080 && exact.h === 1350,
        '本身就係 4:5：原尺寸唔縮');
     ok(w.eval('igPostFitRect')(0, 0, 1080, 1350).w === 1080, '空尺寸唔爆（回全幅）');
+    // IG POST 底部 QR 橫帶（2026-11-28）：IG caption 連結撳唔到，圖入面自帶入口
+    const lay = w.eval('igPostLayout')(1240, 1754);
+    ok(lay.W === 1080 && lay.H === 1350 && lay.bandY === 1140 && lay.bandH === 210,
+       'IG POST 版面：1080×1350，底部橫帶 210px：' + JSON.stringify({ bandY: lay.bandY, bandH: lay.bandH }));
+    ok(lay.page.y + lay.page.h <= lay.bandY && lay.page.w <= 1080,
+       '通告頁完全喺橫帶上面，唔蓋 QR 區：' + JSON.stringify(lay.page));
+    ok(lay.qr.size === 170 && lay.qr.x + lay.qr.size <= 1080 && lay.qr.y >= lay.bandY && lay.qr.y + lay.qr.size <= 1350,
+       'QR 170px 完全喺橫帶入面（右邊）：' + JSON.stringify(lay.qr));
+    ok(lay.textMaxW > 600 && lay.textX === 60, '橫帶左邊文字區夠闊（落款＋掃描指引）');
+    ok(html.includes('drawPosterQr') && html.includes('掃描 QR Code 下載原通告'),
+       'IG POST 圖印 QR Code 直達原通告附件（同海報／Story 一致）');
+    ok(!!sheet.querySelector('[data-act="copy-caption"]'), 'PDF 區都有「複製 Caption」（可複製詳情連結）');
   }
   {
     const domP = boot();

@@ -21,6 +21,19 @@
 程式：`index.html` `igPostFitRect()`／`composeIgPostImage()`／
 `renderPdfPageIgPostBlob()`；測試：`test_share_branch.js`（contain-fit 四個 case）。
 
+## 連結／下載（同日補充：圖入面自帶入口）
+
+IG 貼文 caption 嘅連結撳唔到，Story link sticker 又唔可以經 API 加，
+所以 IG POST 圖底部加咗專用橫帶（210px，唔蓋通告內容）：
+
+- 右邊 **QR Code（170px）直達原通告附件**（`shareUrlFor`，同海報／Story QR 一致），
+  睇圖嘅人掃一掃就下載到原 PDF；QR 畫唔到就改印「詳情連結見 Caption」；
+- 左邊印落款＋「掃描 QR Code 下載原通告」；
+- PDF 區加咗「複製 Caption」（三行文案＋詳情連結，可貼 caption 或第一個留言）。
+
+其他渠道（已存在，唔使新做）：分享面板「複製連結」→ 手動發 Story 貼
+link sticker；「📄 合併成一份 PDF」下載原通告合併版；海報版本身已有 QR。
+
 ## 點解唔喺 Vercel 轉（會爆，唔係流量問題）
 
 1. **Bundle／Storage 爆（真事故）**：伺服器轉 PDF 要 PyMuPDF（~110MB）之類。
