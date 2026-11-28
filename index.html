@@ -2809,6 +2809,25 @@
       return `${location.origin}${location.pathname}?n=${notificationNoticeId(item)}`;
     }
 
+    // IG POST 圖 QR 用嘅連結（2026-11-28）：指去通告專屬頁，唔係 PDF 直連。
+    // 圖本身已經係整張通告頁，再指去 PDF 直連等於重複；專屬頁有標題／
+    // 截止／對象／費用＋開附件，睇圖嘅人掃一掃就睇到齊資料。深鏈短，
+    // QR 密度低，IG 壓縮後仲掃得返。喺本機預覽出圖時 origin 係 localhost，
+    // 印落圖之後會斷 —— 呢種情況改用正式網址（圖片係永久嘅，唔可以錯）。
+    function noticeQrUrlFor(item) {
+      const link = noticeLinkFor(item);
+      try {
+        const u = new URL(link);
+        const host = (u.hostname || '').toLowerCase();
+        if (host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || u.protocol === 'file:') {
+          return `https://scout-circulars.vercel.app/?n=${notificationNoticeId(item)}`;
+        }
+        return link;
+      } catch (_) {
+        return link;
+      }
+    }
+
     // ── 區徽（icons/orgs）：專屬頁徽 + Story 圖角標 ────────────────
     // orgs.json 懶載入；任何失敗（404/冇檔/相解唔到）一律靜默降級，
     // 唔阻出圖、唔阻開頁。fallback 鏈：區 → 佢嘅地域 → 總會。
@@ -4029,9 +4048,10 @@
     //
     // 連結／下載（2026-11-28）：IG 貼文 caption 嘅連結撳唔到，Story link
     // sticker 又唔可以經 API 加，所以圖入面要自帶入口 —— 底部專用橫帶
-    // （唔蓋通告內容）放 QR Code 直達原通告附件（同海報／Story QR 一樣
-    // 用 shareUrlFor 附件直連），左邊印落款＋「掃描 QR Code 下載原通告」。
-    // QR 畫唔到（URL 太長）就改印「詳情連結見 Caption」，唔好印假指引。
+    // （喺通告頁下面，唔蓋任何內容）放 QR Code 指去通告專屬頁
+    //（noticeQrUrlFor：睇標題／截止／對象／費用，再開附件；唔係 PDF 直連，
+    // 因為圖本身已經係整張通告頁）。左邊印落款＋「掃描 QR Code 睇通告詳情」。
+    // QR 畫唔到就改印「詳情連結見 Caption」，唔好印假指引。
     const IG_POST_BAND_H = 210;   // 底部橫帶高（QR 170 + 上下留白）
     const IG_POST_QR = 170;       // QR 尺寸（IG 壓縮後仲掃得返）
     function igPostFitRect(pw, ph, W, H) {
@@ -4044,17 +4064,26 @@
       return { x: Math.round((W - w) / 2), y: Math.round((H - h) / 2), w, h };
     }
 
-    // IG POST 版面：頁區（上）＋橫帶（下）。純函數，方便測試。
-    function igPostLayout(pw, ph) {
-      const W = POSTER_W, H = POSTER_H;
-      const bandH = IG_POST_BAND_H, bandY = H - bandH;
-      const page = igPostFitRect(pw, ph, W, bandY);
+    // IG POST／Story 版面：頁區（上）＋橫帶（下）。純函數，方便測試。
+    // Story（9:16）要避開 IG 介面安全區（頂 250 頭像列／底 360 回覆欄，
+    // 同海報 Story 版一致）：頁區由 y=250 開始，橫帶底邊停喺 H-360，
+    // 唔好俾介面遮住通告頂／QR。
+    const IG_STORY_SAFE_TOP = 250, IG_STORY_SAFE_BOTTOM = 360;
+    function igPostLayout(pw, ph, mode) {
+      const story = mode === 'story';
+      const W = POSTER_W, H = story ? POSTER_STORY_H : POSTER_H;
+      const bandH = IG_POST_BAND_H;
+      const bandY = story ? (H - IG_STORY_SAFE_BOTTOM - bandH) : (H - bandH);
+      const pageH = bandY - (story ? IG_STORY_SAFE_TOP : 0);
+      const page = igPostFitRect(pw, ph, W, pageH);
+      if (story) page.y += IG_STORY_SAFE_TOP;
       const qr = { x: W - POSTER_MX - IG_POST_QR, y: bandY + Math.round((bandH - IG_POST_QR) / 2), size: IG_POST_QR };
       return { W, H, bandY, bandH, page, qr, textX: POSTER_MX, textMaxW: qr.x - POSTER_MX - 28 };
     }
 
-    function composeIgPostImage(pageCanvas, item) {
-      const W = POSTER_W, H = POSTER_H;
+    function composeIgPostImage(pageCanvas, item, mode) {
+      const story = mode === 'story';
+      const W = POSTER_W, H = story ? POSTER_STORY_H : POSTER_H;
       if (!pageCanvas || !pageCanvas.width || !pageCanvas.height) return pageCanvas;
       const out = document.createElement('canvas');
       out.width = W; out.height = H;
@@ -4063,13 +4092,13 @@
       try {
         ctx.fillStyle = '#FFFFFF';
         ctx.fillRect(0, 0, W, H);
-        const L = igPostLayout(pageCanvas.width, pageCanvas.height);
+        const L = igPostLayout(pageCanvas.width, pageCanvas.height, story ? 'story' : 'feed');
         ctx.drawImage(pageCanvas, L.page.x, L.page.y, L.page.w, L.page.h);
         // 橫帶分隔線
         ctx.fillStyle = '#E5E7EB';
         ctx.fillRect(0, L.bandY, W, 2);
-        // QR（附件直連，同海報／Story 一致）；畫唔到就唔好印掃描指引
-        const qrUrl = item ? shareUrlFor(item) : '';
+        // QR（通告專屬頁深鏈，見 noticeQrUrlFor）；畫唔到就唔好印掃描指引
+        const qrUrl = item ? noticeQrUrlFor(item) : '';
         let hasQr = false;
         try { hasQr = !!(qrUrl && posterQrMatrix(qrUrl)); } catch (_) { hasQr = false; }
         if (hasQr) {
@@ -4077,7 +4106,7 @@
         }
         // 左邊文字：落款＋指引（自動縮字，唔出界）
         const credit = SHARE_CREDIT;
-        const hint = hasQr ? '掃描 QR Code 下載原通告' : '詳情連結見 Caption';
+        const hint = hasQr ? '掃描 QR Code 睇通告詳情' : '詳情連結見 Caption';
         ctx.textAlign = 'left';
         ctx.textBaseline = 'alphabetic';
         ctx.fillStyle = '#000000';
@@ -5002,10 +5031,11 @@
                 <button type="button" data-act="pdf-next" aria-label="下一版">下一版 ▶</button>
               </div>
               <img alt="通告內容預覽">
-              <p class="share-ig-hint">手機長撳張圖就直接儲存／轉發；多版通告可以㩒上一版／下一版逐版出圖，或者「分享全部版數」／「合併成一份 PDF」一次過出齊。「📸 IG POST 版（4:5）」會將整張通告頁放進 IG 貼文尺寸（唔裁內容），底部印埋 QR Code，睇圖嘅人掃一掃就下載到原通告；「複製 Caption」有埋可複製嘅詳情連結（IG caption 嘅連結撳唔到，可貼去第一個留言）。每張圖底部都印住圖書館落款（黑字、半號、冇底色條）：---經 通告圖書館 v5.11 整理 @noscout.system。</p>
+              <p class="share-ig-hint">手機長撳張圖就直接儲存／轉發；多版通告可以㩒上一版／下一版逐版出圖，或者「分享全部版數」／「合併成一份 PDF」一次過出齊。「📸 IG POST 版（4:5）」／「📱 Story 版（9:16）」會將整張通告頁放進 IG 貼文／限時動態尺寸（唔裁內容，Story 版避開頭像列同回覆欄），底部印埋 QR Code，睇圖嘅人掃一掃就睇到通告詳情（標題／截止／對象／費用，再開附件）；「複製 Caption」有埋可複製嘅詳情連結（IG caption 嘅連結撳唔到，可貼去第一個留言）。提提：IG 睇 Story／帖文冇「下載」掣，睇嘅人只可以截圖／轉發／收藏，密字通告建議用 POST（可以碌大睇）多過 Story。每張圖底部都印住圖書館落款（黑字、半號、冇底色條）：---經 通告圖書館 v5.11 整理 @noscout.system。</p>
               <div class="share-ig-actions">
                 <a data-role="pdfdl" download>下載圖片</a>
                 <button type="button" data-act="pdf-igpost" data-role="pdf-igpost" hidden>📸 IG POST 版（4:5）</button>
+                <button type="button" data-act="pdf-story" data-role="pdf-story" hidden>📱 Story 版（9:16）</button>
                 <button type="button" data-act="copy-caption">複製 Caption</button>
                 <button type="button" data-act="pdf-all" data-role="pdfall" hidden>💾 全部版數</button>
                 <button type="button" data-act="pdf-merge" data-role="pdfmerge" hidden>📄 合併成一份 PDF</button>
@@ -5077,7 +5107,7 @@
       let pdfDoc = null;  // pdf.js document（關面板 destroy 釋放記憶體）
       let pdfKey = '';
       let pdfPage = 1;
-      let pdfIgPost = false;  // true = 預覽／下載出 IG POST 4:5 版（整頁 contain-fit）
+      let pdfMode = 'page';  // 'page' 原版 A4 | 'igpost' IG POST 4:5 | 'story' Story 9:16
       let pdfFileBlob = null;  // 合併好嘅多頁 PDF（一次過分享／拖入 WhatsApp 用）
       let pdfFileUrl = null;
 
@@ -5139,14 +5169,15 @@
         return { blob: await canvasBlob(outCv, 'image/png'), name: pdfFileNameFor(num) };
       }
 
-      // IG POST 版一版：整頁放進 1080×1350 白底（唔裁內容）＋底部 QR 橫帶，
-      // 檔名加 -igpost
-      async function renderPdfPageIgPostBlob(num) {
+      // IG POST／Story 版一版：整頁放進白底（唔裁內容）＋底部 QR 橫帶，
+      // 檔名加 -igpost／-story
+      async function renderPdfPageIgPostBlob(num, mode) {
+        const story = mode === 'story';
         const pageCv = await renderPdfPageCanvas(num, PDF_IMAGE_WIDTH);
-        const outCv = composeIgPostImage(pageCv, item);
+        const outCv = composeIgPostImage(pageCv, item, story ? 'story' : 'feed');
         return {
           blob: await canvasBlob(outCv, 'image/png'),
-          name: pdfFileNameFor(num).replace(/\.png$/, '-igpost.png'),
+          name: pdfFileNameFor(num).replace(/\.png$/, story ? '-story.png' : '-igpost.png'),
         };
       }
 
@@ -5227,12 +5258,13 @@
         // 之後每次畫完圖都 ReferenceError → 預覽被收埋＋誤報「來源站連唔到」。
         const nav = box.querySelector('[data-role="pdfnav"]');
         const total = pdfDoc.numPages;
-        status.textContent = pdfIgPost
-          ? `畫緊 IG POST 版第 ${num} 版（共 ${total} 版）…`
+        const modeLabel = pdfMode === 'igpost' ? 'IG POST 版' : (pdfMode === 'story' ? 'Story 版' : '');
+        status.textContent = modeLabel
+          ? `畫緊${modeLabel}第 ${num} 版（共 ${total} 版）…`
           : `畫緊第 ${num} 版（共 ${total} 版）…`;
-        const { blob, name } = pdfIgPost
-          ? await renderPdfPageIgPostBlob(num)
-          : await renderPdfPageBlob(num);
+        const { blob, name } = pdfMode === 'page'
+          ? await renderPdfPageBlob(num)
+          : await renderPdfPageIgPostBlob(num, pdfMode);
         if (pdfImgUrl) { try { URL.revokeObjectURL(pdfImgUrl); } catch (_) {} }
         pdfImgUrl = URL.createObjectURL(blob);
         pdfBlob = blob;
@@ -5249,7 +5281,10 @@
         const multi = total > 1;
         const igPostBtn = box.querySelector('[data-role="pdf-igpost"]');
         igPostBtn.hidden = false;
-        igPostBtn.textContent = pdfIgPost ? '📄 返去原版' : '📸 IG POST 版（4:5）';
+        igPostBtn.textContent = pdfMode === 'igpost' ? '📄 返去原版' : '📸 IG POST 版（4:5）';
+        const storyBtn = box.querySelector('[data-role="pdf-story"]');
+        storyBtn.hidden = false;
+        storyBtn.textContent = pdfMode === 'story' ? '📄 返去原版' : '📱 Story 版（9:16）';
         box.querySelector('[data-role="pdfall"]').hidden = !multi;
         box.querySelector('[data-role="pdfmerge"]').hidden = !multi;
         box.querySelector('[data-role="pdfshare"]').textContent = multi ? '📤 分享此版' : '📤 分享圖片';
@@ -5492,15 +5527,17 @@
           try { await renderPdfPage(num); } catch (_) { showToast('呢一版畫唔到，試下其他版。'); }
           return;
         }
-        if (act === 'pdf-igpost') {
-          // IG POST 版／原版切換：整頁放進 4:5（唔裁）⇄ 原版 A4 頁。
+        if (act === 'pdf-igpost' || act === 'pdf-story') {
+          // IG POST 4:5／Story 9:16／原版切換：整頁放進版面（唔裁）⇄ 原版 A4 頁。
           // 純本機 canvas，唔經 Vercel；「全部版數」／合併 PDF 照舊用原版。
           if (!pdfDoc) return;
-          pdfIgPost = !pdfIgPost;
+          const target = act === 'pdf-igpost' ? 'igpost' : 'story';
+          const prevMode = pdfMode;
+          pdfMode = (pdfMode === target) ? 'page' : target;
           try { await renderPdfPage(pdfPage); }
           catch (_) {
-            pdfIgPost = !pdfIgPost;
-            showToast('IG POST 版畫唔到，用返原版。');
+            pdfMode = prevMode;
+            showToast(target === 'story' ? 'Story 版畫唔到，用返原版。' : 'IG POST 版畫唔到，用返原版。');
           }
           return;
         }

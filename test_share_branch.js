@@ -522,9 +522,27 @@ const click = (w, el) => el.dispatchEvent(new w.MouseEvent('click', { bubbles: t
     ok(lay.qr.size === 170 && lay.qr.x + lay.qr.size <= 1080 && lay.qr.y >= lay.bandY && lay.qr.y + lay.qr.size <= 1350,
        'QR 170px 完全喺橫帶入面（右邊）：' + JSON.stringify(lay.qr));
     ok(lay.textMaxW > 600 && lay.textX === 60, '橫帶左邊文字區夠闊（落款＋掃描指引）');
-    ok(html.includes('drawPosterQr') && html.includes('掃描 QR Code 下載原通告'),
-       'IG POST 圖印 QR Code 直達原通告附件（同海報／Story 一致）');
+    ok(html.includes('drawPosterQr') && html.includes('掃描 QR Code 睇通告詳情'),
+       'IG POST 圖印 QR Code 指去通告專屬頁（睇詳情再開附件，唔係 PDF 直連）');
+    {
+      const qrUrl = w.eval('noticeQrUrlFor')({ source_site: '筲箕灣區', pdf_url: PDF_B });
+      ok(/^https:\/\/example\.org\/\?n=[a-f0-9]{16}$/.test(qrUrl),
+         'QR 連結係專屬頁深鏈 ?n=<16hex>（短，IG 壓縮後仲掃得返）：' + qrUrl);
+      ok(qrUrl === w.eval('noticeLinkFor')({ source_site: '筲箕灣區', pdf_url: PDF_B }),
+         'QR 連結同「複製連結」深鏈同源（Story sticker 著陸同一張通告）');
+    }
     ok(!!sheet.querySelector('[data-act="copy-caption"]'), 'PDF 區都有「複製 Caption」（可複製詳情連結）');
+    // Story 9:16 版（2026-11-28）：避開頭像列（頂 250）同回覆欄（底 360）
+    ok(!!sheet.querySelector('[data-act="pdf-story"]'), '分享面板有「Story 版」掣');
+    {
+      const s = w.eval('igPostLayout')(1240, 1754, 'story');
+      ok(s.W === 1080 && s.H === 1920 && s.bandY === 1350 && s.bandH === 210,
+         'Story 版面：1080×1920，橫帶停喺回覆欄上面（bandY=1350）：' + JSON.stringify({ bandY: s.bandY }));
+      ok(s.page.y >= 250 && s.page.y + s.page.h <= s.bandY,
+         'Story 通告頁完全喺安全區入面（唔俾頭像列／回覆欄遮）：' + JSON.stringify(s.page));
+      ok(s.qr.y >= s.bandY && s.qr.y + s.qr.size <= 1560,
+         'Story QR 完全喺橫帶入面，唔入回覆欄：' + JSON.stringify(s.qr));
+    }
   }
   {
     const domP = boot();
