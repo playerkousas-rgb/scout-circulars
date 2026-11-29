@@ -1,9 +1,11 @@
 # ============================================================
 # PDF POST trial (user 2026-11-28): whole PDF first page as IG feed image.
-# No data extraction — any notice with pdf_url qualifies. Daily cap 20;
-# unfinished backlog carries to next days via Supabase state
-# (scout-pdf-post-temp/pdf-post-state.json). Story workflow is paused
-# separately (story-draft.yml schedule disabled, file kept).
+# No data extraction — any notice with pdf_url qualifies. Today-only
+# (captured_date == today HKT); old backlog is NOT backfilled (user:
+# start from today's notices). Daily cap 20; Supabase state
+# (scout-pdf-post-temp/pdf-post-state.json) only prevents same-day
+# duplicates. Story workflow is paused separately (story-draft.yml
+# schedule disabled, file kept).
 #
 # 20/day note: IG POST and Story are counted separately by Meta. 20/day
 # here is our self-imposed safety cap for feed POSTs (spam/rate-limit
@@ -64,13 +66,13 @@ jobs:
         run: |
           python -m pip install --disable-pip-version-check PyMuPDF pillow
 
-      - name: Download Supabase backlog state
+      - name: Download Supabase state (same-day dedup)
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
         run: python .github/scripts/pdf_post_storage.py download-state --state "$RUNNER_TEMP/pdf-post-state.json"
 
-      - name: Build PDF POST queue (max 20/day, backlog carryover)
+      - name: Build PDF POST queue (today only, max 20/day)
         id: queue
         run: |
           python3 pdf_post_queue.py --state "$RUNNER_TEMP/pdf-post-state.json" --out "$RUNNER_TEMP/pdf-post-queue.json" --limit "$POST_LIMIT"
@@ -197,11 +199,11 @@ jobs:
           if [ -z "${{ steps.queue.outputs.count }}" ]; then
             echo "Queue step did not produce outputs; check the earlier failure log." >> "$GITHUB_STEP_SUMMARY"
           elif [ "${{ steps.queue.outputs.count }}" = "0" ]; then
-            echo "No unpublished PDF notices; backlog ${{ steps.queue.outputs.backlog_count }}, already today ${{ steps.queue.outputs.already_today }}." >> "$GITHUB_STEP_SUMMARY"
+            echo "No unpublished PDF notices today; already today ${{ steps.queue.outputs.already_today }}." >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "Queued ${{ steps.queue.outputs.count }} PDF POSTs (backlog ${{ steps.queue.outputs.backlog_count }}, already today ${{ steps.queue.outputs.already_today }}, remaining ${{ steps.queue.outputs.remaining }})." >> "$GITHUB_STEP_SUMMARY"
+            echo "Queued ${{ steps.queue.outputs.count }} PDF POSTs for today (already today ${{ steps.queue.outputs.already_today }}, remaining ${{ steps.queue.outputs.remaining }})." >> "$GITHUB_STEP_SUMMARY"
             if [ "$PUBLISH_POSTS" = "true" ]; then
-              echo "Publish mode; each notice is posted once after image + container verified. Unpublished backlog carries to next day." >> "$GITHUB_STEP_SUMMARY"
+              echo "Publish mode; each notice is posted once after image + container verified. Old notices are never backfilled." >> "$GITHUB_STEP_SUMMARY"
             else
               echo "Preview mode only; no image was published." >> "$GITHUB_STEP_SUMMARY"
             fi

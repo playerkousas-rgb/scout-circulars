@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
-"""PDF POST queue: pick unpublished PDF notices for IG feed trial.
+"""PDF POST queue: pick today's unpublished PDF notices for IG feed trial.
 
 No data extraction needed (unlike Story which requires title/date/source/
 category/region/attachment/deadline/audience/fee). Any notice with a
-pdf_url qualifies. Unpublished backlog carries over across days (unlike
-Story which never re-queues). Daily cap 20 (user 2026-11-28 trial rule);
-today's remaining = 20 - already published today (from Supabase state).
+pdf_url qualifies. Only captured_date == today (HKT) is eligible — old
+backlog is NOT backfilled (user 2026-11-28: start from today's notices,
+do not post old ones). Daily cap 20 (user trial rule); today's remaining
+= 20 - already published today (from Supabase state). State only prevents
+same-day duplicates if the workflow runs twice; it does not carry old
+notices to another day.
 
 stdlib only, no network. State file is Supabase-managed (see
 .github/scripts/pdf_post_storage.py); this script only reads cache.json
 and an optional --state file to exclude published IDs.
 
 Identity: (source_site, pdf_url) — same as core.py / notify.py.
-Sorting: captured_date oldest first (FIFO backlog), then date, source, title.
+Sorting: date, source, title (today's notices only).
 """
 from __future__ import annotations
 
@@ -58,13 +61,16 @@ def notice_key(item: dict) -> str:
     return f"{source}\x1f{url}"
 
 
-def _candidates(cache: dict) -> list[dict]:
+def _candidates(cache: dict, today: str) -> list[dict]:
+    """Today-only candidates (captured_date == today). Old backlog ignored."""
     items: list[dict] = []
     for section, arr in (cache.get("data") or {}).items():
         if not isinstance(arr, list):
             continue
         for it in arr:
             if not isinstance(it, dict) or it.get("suppress_notifications"):
+                continue
+            if str(it.get("captured_date") or "")[:10] != today:
                 continue
             source_site = str(it.get("source_site") or section).strip()
             if source_site in TOOLS_SOURCES:
@@ -86,8 +92,7 @@ def _candidates(cache: dict) -> list[dict]:
                 "captured_date": str(it.get("captured_date") or "")[:10],
                 "key": notice_key({"source_site": source_site, "pdf_url": pdf_url, "url": it.get("url")}),
             })
-    # FIFO: oldest captured first so backlog drains in order.
-    items.sort(key=lambda x: (x["captured_date"] or "9999-99-99", x["date"] or "9999-99-99", x["source_site"], x["title"]))
+    items.sort(key=lambda x: (x["date"] or "9999-99-99", x["source_site"], x["title"]))
     return items
 
 
@@ -100,7 +105,7 @@ def build_queue(cache: dict, state: dict | None, today: str, limit: int | None =
     cap = min(limit, remaining) if limit and limit > 0 else remaining
     cap = min(cap, MAX_DAILY_POSTS)
 
-    candidates = _candidates(cache)
+    candidates = _candidates(cache, today)
     # Deduplicate by URL/title identity (same as Story).
     seen_urls: set[str] = set()
     seen_titles: set[str] = set()

@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""PDF POST temporary JPEG storage + persistent backlog state.
+"""PDF POST temporary JPEG storage + same-day dedup state.
 
 Uses existing Actions SUPABASE_URL/SUPABASE_SERVICE_KEY. Images live in
 scout-pdf-post-temp bucket under a unique run prefix (deleted after
-confirmed success; failures expire via cleanup). Backlog state lives at
-pdf-post-state.json in the same bucket (never cleaned up) so unpublished
-notices carry over across days (user 2026-11-28: today unfinished →
-tomorrow, then day after).
+confirmed success; failures expire via cleanup). State lives at
+pdf-post-state.json in the same bucket (never cleaned up) to prevent
+same-day duplicates if the workflow runs twice. Queue is today-only
+(captured_date == today); old notices are never backfilled (user
+2026-11-28: start from today's notices).
 
 State shape: {"published": ["source\\x1furl", ...], "daily_counts": {"YYYY-MM-DD": n}}
 """
