@@ -1,4 +1,9 @@
 # ============================================================
+# ⚠️ PAUSED 2026-11-29 (user: PDF full image as STORY, not POST).
+# Daily schedule is disabled below — do NOT delete this file.
+# To resume POST, uncomment the schedule block.
+# Manual workflow_dispatch still works for one-off previews.
+# ============================================================
 # PDF POST trial (user 2026-11-28): whole PDF first page as IG feed image.
 # No data extraction — any notice with pdf_url qualifies. Today-only
 # (captured_date == today HKT); old backlog is NOT backfilled (user:
@@ -19,8 +24,9 @@
 name: Instagram PDF POST (Trial)
 
 on:
-  schedule:
-    - cron: "0 4 * * *"
+  # PAUSED 2026-11-29: schedule disabled for PDF Story trial (file kept, not deleted).
+  # schedule:
+  #   - cron: "0 4 * * *"
   workflow_dispatch:
     inputs:
       publish:

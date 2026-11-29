@@ -1,0 +1,211 @@
+# ============================================================
+# PDF Story trial (user 2026-11-29): whole PDF first page as IG Story.
+# No data extraction — any notice with pdf_url qualifies. Daily cap 20;
+# if cap hit, remainder stays pending in Supabase state
+# (scout-pdf-story-temp/pdf-story-state.json) and posts tomorrow
+# (user: 怕觸 IG 上限就暫存明天先上). Old pre-today backlog is NOT
+# backfilled; pending only carries today's unfinished forward.
+# POST workflow (ig-pdf-post.yml) is paused separately (schedule
+# disabled, file kept). Old poster Story (story-draft.yml) also paused.
+#
+# Schedule 12:00 HKT (04:00 UTC), same window as Story (after scrape).
+# Publish-mode JPEGs use a dedicated Supabase bucket, deleted after
+# confirmed success; failures expire via cleanup. No Git image commits.
+# ============================================================
+
+name: Instagram PDF Story (Trial)
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Also publish to Instagram (default: preview only)"
+        required: false
+        default: false
+        type: boolean
+      limit:
+        description: "Max stories this run (0 = up to 20/day remaining)"
+        required: false
+        default: 0
+        type: number
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scout-circulars-pdf-story
+  cancel-in-progress: false
+
+jobs:
+  story:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      PYTHONUTF8: "1"
+      TZ: "Asia/Hong_Kong"
+      PUBLISH_STORIES: ${{ github.event_name == 'schedule' || inputs.publish }}
+      STORY_LIMIT: ${{ inputs.limit || 0 }}
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Load latest complete data snapshot
+        run: python tools/data_snapshot.py load
+
+      - name: Install PDF renderer
+        run: |
+          python -m pip install --disable-pip-version-check PyMuPDF pillow
+
+      - name: Download Supabase state (pending carryover)
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+        run: python .github/scripts/pdf_story_storage.py download-state --state "$RUNNER_TEMP/pdf-story-state.json"
+
+      - name: Build PDF Story queue (today + pending, max 20/day)
+        id: queue
+        run: |
+          python3 pdf_story_queue.py --state "$RUNNER_TEMP/pdf-story-state.json" --out "$RUNNER_TEMP/pdf-story-queue.json" --limit "$STORY_LIMIT"
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          from pathlib import Path
+          q = json.loads(Path(os.environ["RUNNER_TEMP"], "pdf-story-queue.json").read_text(encoding="utf-8"))
+          print(f"today={q['today']}")
+          print(f"count={q['count']}")
+          print(f"pending_count={q['pending_count']}")
+          print(f"already_today={q['already_published_today']}")
+          print(f"remaining={q['remaining_today']}")
+          PY
+
+      - name: Validate Instagram publishing configuration
+        if: env.PUBLISH_STORIES == 'true'
+        env:
+          INSTAGRAM_USER_ID: ${{ secrets.INSTAGRAM_USER_ID }}
+          INSTAGRAM_ACCESS_TOKEN: ${{ secrets.INSTAGRAM_ACCESS_TOKEN }}
+          INSTAGRAM_GRAPH_API_BASE: ${{ vars.INSTAGRAM_GRAPH_API_BASE || 'https://graph.facebook.com' }}
+          INSTAGRAM_GRAPH_API_VERSION: ${{ vars.INSTAGRAM_GRAPH_API_VERSION || 'v25.0' }}
+        run: |
+          if [ -z "$INSTAGRAM_USER_ID" ]; then
+            echo "::error::Configure the INSTAGRAM_USER_ID GitHub Actions secret (numeric Instagram professional-account ID)."
+            exit 1
+          fi
+          if [ -z "$INSTAGRAM_ACCESS_TOKEN" ]; then
+            echo "::error::Configure the INSTAGRAM_ACCESS_TOKEN GitHub Actions secret. Do not paste tokens into workflow logs or chat."
+            exit 1
+          fi
+          status=$(curl -sS -o "$RUNNER_TEMP/ig_check.json" -w '%{http_code}' -G \
+            "$INSTAGRAM_GRAPH_API_BASE/$INSTAGRAM_GRAPH_API_VERSION/$INSTAGRAM_USER_ID" \
+            --data-urlencode "fields=id,username" \
+            --data-urlencode "access_token=$INSTAGRAM_ACCESS_TOKEN")
+          if [ "$status" != "200" ]; then
+            echo "::error::Instagram Graph API credential check failed (HTTP $status). Verify INSTAGRAM_USER_ID and INSTAGRAM_ACCESS_TOKEN."
+            cat "$RUNNER_TEMP/ig_check.json" || true
+            exit 1
+          fi
+          username=$(python3 -c "import json,os;print(json.load(open(os.environ['RUNNER_TEMP']+'/ig_check.json')).get('username',''))")
+          echo "✅ Instagram credentials verified for account: @${username}"
+          echo "Instagram credentials verified for account: @${username}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Render PDF first pages as Story JPEG
+        if: steps.queue.outputs.count != '0'
+        run: |
+          python3 tools/render_pdf_stories.py \
+            --queue "$RUNNER_TEMP/pdf-story-queue.json" \
+            --out "$RUNNER_TEMP/pdf-story-output"
+
+      - name: Upload manual preview (does not publish)
+        if: github.event_name == 'workflow_dispatch' && steps.queue.outputs.count != '0' && env.PUBLISH_STORIES != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pdf-story-preview-${{ steps.queue.outputs.today }}
+          path: ${{ runner.temp }}/pdf-story-output/${{ steps.queue.outputs.today }}/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload temporary JPEGs (never committed to Git)
+        id: temp_images
+        if: steps.queue.outputs.count != '0' && env.PUBLISH_STORIES == 'true'
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+        run: |
+          python .github/scripts/pdf_story_storage.py upload \
+            --manifest "$RUNNER_TEMP/pdf-story-output/${{ steps.queue.outputs.today }}/manifest.json"
+
+      - name: Publish PDF Stories (verified ready, posted once)
+        id: publish
+        if: steps.queue.outputs.count != '0' && env.PUBLISH_STORIES == 'true'
+        env:
+          TODAY: ${{ steps.queue.outputs.today }}
+          STORY_IMAGE_BASE_URL: ${{ steps.temp_images.outputs.base_url }}
+          INSTAGRAM_USER_ID: ${{ secrets.INSTAGRAM_USER_ID }}
+          INSTAGRAM_ACCESS_TOKEN: ${{ secrets.INSTAGRAM_ACCESS_TOKEN }}
+          INSTAGRAM_GRAPH_API_BASE: ${{ vars.INSTAGRAM_GRAPH_API_BASE || 'https://graph.facebook.com' }}
+          INSTAGRAM_GRAPH_API_VERSION: ${{ vars.INSTAGRAM_GRAPH_API_VERSION || 'v25.0' }}
+        run: |
+          python3 .github/scripts/publish_instagram_pdf_stories.py \
+            --manifest "$RUNNER_TEMP/pdf-story-output/$TODAY/manifest.json" \
+            --base-url "$STORY_IMAGE_BASE_URL" \
+            --published-out "$RUNNER_TEMP/published.json"
+
+      - name: Merge published keys into Supabase state (pending carryover)
+        if: steps.publish.outcome == 'success' && env.PUBLISH_STORIES == 'true'
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          TODAY: ${{ steps.queue.outputs.today }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          state_path = Path(os.environ["RUNNER_TEMP"], "pdf-story-state.json")
+          queue_path = Path(os.environ["RUNNER_TEMP"], "pdf-story-queue.json")
+          pub_path = Path(os.environ["RUNNER_TEMP"], "published.json")
+          state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {"pending": [], "published": [], "daily_counts": {}}
+          queue = json.loads(queue_path.read_text(encoding="utf-8")) if queue_path.exists() else {}
+          published = json.loads(pub_path.read_text(encoding="utf-8")).get("published_keys", []) if pub_path.exists() else []
+          today = os.environ["TODAY"]
+          pending_all = queue.get("pending_all") or state.get("pending") or []
+          # Remove published from pending; keep remainder for tomorrow.
+          remaining_pending = [p for p in pending_all if str(p.get("key") or "") not in set(published)]
+          merged_published = list(dict.fromkeys((state.get("published") or []) + published))
+          counts = dict(state.get("daily_counts") or {})
+          counts[today] = int(counts.get(today, 0)) + len(published)
+          for k in sorted(counts.keys())[:-30]:
+              counts.pop(k, None)
+          state = {"pending": remaining_pending, "published": merged_published, "daily_counts": counts}
+          state_path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+          print(f"State: {len(merged_published)} total published, {len(published)} today, {len(remaining_pending)} pending for tomorrow")
+          PY
+          python .github/scripts/pdf_story_storage.py upload-state --state "$RUNNER_TEMP/pdf-story-state.json"
+
+      - name: Delete temporary images after confirmed successful publication
+        if: steps.publish.outcome == 'success' && steps.temp_images.outputs.prefix != ''
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          STORY_PREFIX: ${{ steps.temp_images.outputs.prefix }}
+        run: python .github/scripts/pdf_story_storage.py remove --prefix "$STORY_PREFIX"
+
+      - name: Run summary
+        if: always()
+        run: |
+          if [ -z "${{ steps.queue.outputs.count }}" ]; then
+            echo "Queue step did not produce outputs; check the earlier failure log." >> "$GITHUB_STEP_SUMMARY"
+          elif [ "${{ steps.queue.outputs.count }}" = "0" ]; then
+            echo "No unpublished PDF notices today; pending ${{ steps.queue.outputs.pending_count }}, already today ${{ steps.queue.outputs.already_today }}." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Queued ${{ steps.queue.outputs.count }} PDF Stories (pending ${{ steps.queue.outputs.pending_count }}, already today ${{ steps.queue.outputs.already_today }}, remaining ${{ steps.queue.outputs.remaining }})." >> "$GITHUB_STEP_SUMMARY"
+            if [ "$PUBLISH_STORIES" = "true" ]; then
+              echo "Publish mode; each notice posted once after image + container verified. Over-cap remainder stays pending for tomorrow." >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "Preview mode only; no image was published." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
