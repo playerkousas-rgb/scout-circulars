@@ -2809,6 +2809,25 @@
       return `${location.origin}${location.pathname}?n=${notificationNoticeId(item)}`;
     }
 
+    // IG POST 圖 QR 用嘅連結（2026-11-28）：指去通告專屬頁，唔係 PDF 直連。
+    // 圖本身已經係整張通告頁，再指去 PDF 直連等於重複；專屬頁有標題／
+    // 截止／對象／費用＋開附件，睇圖嘅人掃一掃就睇到齊資料。深鏈短，
+    // QR 密度低，IG 壓縮後仲掃得返。喺本機預覽出圖時 origin 係 localhost，
+    // 印落圖之後會斷 —— 呢種情況改用正式網址（圖片係永久嘅，唔可以錯）。
+    function noticeQrUrlFor(item) {
+      const link = noticeLinkFor(item);
+      try {
+        const u = new URL(link);
+        const host = (u.hostname || '').toLowerCase();
+        if (host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || u.protocol === 'file:') {
+          return `https://scout-circulars.vercel.app/?n=${notificationNoticeId(item)}`;
+        }
+        return link;
+      } catch (_) {
+        return link;
+      }
+    }
+
     // ── 區徽（icons/orgs）：專屬頁徽 + Story 圖角標 ────────────────
     // orgs.json 懶載入；任何失敗（404/冇檔/相解唔到）一律靜默降級，
     // 唔阻出圖、唔阻開頁。fallback 鏈：區 → 佢嘅地域 → 總會。
@@ -3980,40 +3999,69 @@
       return s + '…';
     }
 
-    // ── PDF 內文出圖嘅落款（廣告位）────────────────────────────────────
-    // 只印呢一句，一個字都唔改：---經 通告圖書館 v5.11 整理 @noscout.system
-    // 通告一定係白底，所以唔再加底色條／灰字。黑字直接印喺原頁最底。
-    // 字級＝而家廣告主字嘅一半（舊 bandH*0.30 嗰級的 1/2）。
-    // 純 canvas，零 function／零 storage／零上傳。任何一步失敗都回原頁。
-    function pdfImageFooter(item, pageNum, pageCount) {
-      return { credit: SHARE_CREDIT };
+    // ── PDF 內文出圖：通告原頁，唔印落款／廣告 ──────────────────────────
+    // 用戶 2026-11-28：圖由 IG 轉發出去就夠，唔使賣廣告 —— 頁底唔印
+    // SHARE_CREDIT，唔加任何覆蓋，出一張乾淨原頁。保留函數名同簽名，
+    // 呼叫方唔使改；純 canvas，零 function／零 storage／零上傳。
+    //（文案落款 SHARE_CREDIT 仲喺 shareTextFor 入面，複製文字／Caption 用。）
+    function composePdfImage(pageCanvas) {
+      return pageCanvas;
     }
 
-    function composePdfImage(pageCanvas, item, pageNum, pageCount, badgeImg) {
-      const W = pageCanvas.width, H = pageCanvas.height;
-      if (!W || !H) return pageCanvas;
-      const credit = pdfImageFooter(item, pageNum, pageCount).credit;
+    // ── IG POST 版（整張 PDF 頁放進 4:5，唔裁唔縮走內容）──────────────────
+    // 用戶意見：IG POST 直接貼整張通告 PDF 頁比海報設計更實用。呢度唔經
+    // Vercel 轉圖（伺服器轉要 PyMuPDF ~110MB bundle，重演 2026-09-17
+    // Functions Storage 爆 11.82GB 事故）——同「轉換內文做圖」一樣，純
+    // 用戶部機 canvas 合成：白底 1080×1350，整頁 contain-fit 置中，
+    // IG feed 唔會裁走頂／底。純函數 igPostFitRect／igPostLayout 方便測試。
+    //
+    // 連結／下載（2026-11-28）：用戶裁定唔使 QR、唔使橫帶、唔使落款廣告
+    // —— 圖由 IG 轉發出去就夠，睇嘅人放大同轉發已經足夠。兩邊都係淨係
+    // 通告原頁（POST 4:5／Story 9:16）。IG_POST_BAND_H／IG_POST_QR 保留
+    // 做版面參數（而家 0／唔用），唔好刪：測試同版面函數引用。
+    const IG_POST_BAND_H = 0;     // 已唔用橫帶（用戶 2026-11-28）
+    const IG_POST_QR = 170;       // 已唔用 QR（保留參數）
+    function igPostFitRect(pw, ph, W, H) {
+      pw = Number(pw) || 0; ph = Number(ph) || 0;
+      W = Number(W) || POSTER_W; H = Number(H) || POSTER_H;
+      if (!pw || !ph) return { x: 0, y: 0, w: W, h: H };
+      const scale = Math.min(W / pw, H / ph);
+      const w = Math.max(1, Math.round(pw * scale));
+      const h = Math.max(1, Math.round(ph * scale));
+      return { x: Math.round((W - w) / 2), y: Math.round((H - h) / 2), w, h };
+    }
+
+    // IG POST／Story 版面：整張通告頁放進版面（唔裁）。純函數，方便測試。
+    // Story（9:16）要避開 IG 介面安全區（頂 250 頭像列／底 360 回覆欄，
+    // 同海報 Story 版一致）：頁區由 y=250 開始，底邊停喺 H-360。
+    // 用戶 2026-11-28：唔使 QR、唔使橫帶、唔使落款廣告 —— 圖由 IG 轉發
+    // 出去就夠，睇嘅人放大同轉發已經足夠。兩邊都係淨係通告原頁。
+    const IG_STORY_SAFE_TOP = 250, IG_STORY_SAFE_BOTTOM = 360;
+    function igPostLayout(pw, ph, mode) {
+      const story = mode === 'story';
+      const W = POSTER_W, H = story ? POSTER_STORY_H : POSTER_H;
+      const bandH = 0, bandY = story ? (H - IG_STORY_SAFE_BOTTOM) : H;
+      const pageH = bandY - (story ? IG_STORY_SAFE_TOP : 0);
+      const page = igPostFitRect(pw, ph, W, pageH);
+      if (story) page.y += IG_STORY_SAFE_TOP;
+      const qr = { x: W - POSTER_MX - IG_POST_QR, y: bandY, size: IG_POST_QR };
+      return { W, H, bandY, bandH, page, qr, textX: POSTER_MX, textMaxW: qr.x - POSTER_MX - 28, showBand: false };
+    }
+
+    function composeIgPostImage(pageCanvas, item, mode) {
+      const story = mode === 'story';
+      const W = POSTER_W, H = story ? POSTER_STORY_H : POSTER_H;
+      if (!pageCanvas || !pageCanvas.width || !pageCanvas.height) return pageCanvas;
       const out = document.createElement('canvas');
-      out.width = W;
-      out.height = H; // 唔加底色帶
+      out.width = W; out.height = H;
       const ctx = out.getContext('2d');
       if (!ctx) return pageCanvas;
       try {
-        ctx.drawImage(pageCanvas, 0, 0);
-        const oldBand = Math.max(112, Math.round(W * 0.135));
-        const oldCredit = Math.max(24, Math.round(oldBand * 0.30));
-        let size = Math.max(12, Math.round(oldCredit / 2));
-        const padX = Math.max(8, Math.round(W * 0.03));
-        ctx.textAlign = 'left';
-        ctx.textBaseline = 'bottom';
-        ctx.fillStyle = '#000000';
-        ctx.font = `400 ${size}px ${POSTER_FONT}`;
-        const maxW = Math.max(20, W - padX * 2);
-        while (size > 10 && ctx.measureText(credit).width > maxW) {
-          size -= 1;
-          ctx.font = `400 ${size}px ${POSTER_FONT}`;
-        }
-        ctx.fillText(credit, padX, H - Math.max(4, Math.round(size * 0.25)));
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, W, H);
+        const L = igPostLayout(pageCanvas.width, pageCanvas.height, story ? 'story' : 'feed');
+        ctx.drawImage(pageCanvas, L.page.x, L.page.y, L.page.w, L.page.h);
+        // 唔用 QR／橫帶／落款：整張通告頁就係全部（用戶 2026-11-28）
       } catch (_) {
         return pageCanvas;
       }
@@ -4348,7 +4396,7 @@
     // 點解要 PDF：瀏覽器剪貼板一次只放得「一張」圖（Chrome 明文限制），所以
     // 多過一版嘅通告冇可能靠 Ctrl+V 一次過貼晒。一份多頁 PDF ＝ 一個檔案載齊
     // 所有版：WhatsApp 當文件傳（唔會被二次壓縮），收件人一開就睇齊全部版，
-    // 亦可以一次過拖入 WhatsApp Web／電腦版。每版照樣印住圖書館落款。
+    // 亦可以一次過拖入 WhatsApp Web／電腦版。每版都係通告原頁（唔印落款）。
     // 全部喺用戶部機做，唔會經過 Vercel／storage。
     function pdfLatinBytes(str) {
       const out = new Uint8Array(str.length);
@@ -4921,9 +4969,12 @@
                 <button type="button" data-act="pdf-next" aria-label="下一版">下一版 ▶</button>
               </div>
               <img alt="通告內容預覽">
-              <p class="share-ig-hint">手機長撳張圖就直接儲存／轉發；多版通告可以㩒上一版／下一版逐版出圖，或者「分享全部版數」／「合併成一份 PDF」一次過出齊。每張圖底部都印住圖書館落款（黑字、半號、冇底色條）：---經 通告圖書館 v5.11 整理 @noscout.system。</p>
+              <p class="share-ig-hint">手機長撳張圖就直接儲存／轉發；多版通告可以㩒上一版／下一版逐版出圖，或者「分享全部版數」／「合併成一份 PDF」一次過出齊。「📸 IG POST 版（4:5）」／「📱 Story 版（9:16）」會將整張通告頁放進 IG 貼文／限時動態尺寸（唔裁內容，唔印 QR、唔印落款，Story 版避開頭像列同回覆欄），睇嘅人可以放大同轉發；「複製 Caption」有埋可複製嘅詳情連結（IG caption 嘅連結撳唔到，可貼去第一個留言）。提提：IG 睇 Story／帖文冇「下載」掣，睇嘅人只可以截圖／轉發／收藏，密字通告建議用 POST（可以碌大睇）多過 Story。</p>
               <div class="share-ig-actions">
                 <a data-role="pdfdl" download>下載圖片</a>
+                <button type="button" data-act="pdf-igpost" data-role="pdf-igpost" hidden>📸 IG POST 版（4:5）</button>
+                <button type="button" data-act="pdf-story" data-role="pdf-story" hidden>📱 Story 版（9:16）</button>
+                <button type="button" data-act="copy-caption">複製 Caption</button>
                 <button type="button" data-act="pdf-all" data-role="pdfall" hidden>💾 全部版數</button>
                 <button type="button" data-act="pdf-merge" data-role="pdfmerge" hidden>📄 合併成一份 PDF</button>
                 <button type="button" data-act="copy-image" data-kind="pdf" data-role="pdfcopy">📋 複製圖片</button>
@@ -4988,12 +5039,13 @@
       let igBlob = null;  // 生成咗嘅 PNG blob（「直接分享」用）
       let igDesign = 'auto';  // 'auto' = 跟分類自動揀款（同 Actions 草稿一致）；否則指定款 id
       let igPicking = false;  // 一次只做一個 render（避免狂撳縮圖時搶 canvas）
-      let badgePromise = null;  // 呢張通告嘅區徽只 decode 一次（IG 圖同 PDF 落款共用）
+      let badgePromise = null;  // 呢張通告嘅區徽只 decode 一次（IG 圖用）
       let pdfImgUrl = null;
       let pdfBlob = null;
       let pdfDoc = null;  // pdf.js document（關面板 destroy 釋放記憶體）
       let pdfKey = '';
       let pdfPage = 1;
+      let pdfMode = 'page';  // 'page' 原版 A4 | 'igpost' IG POST 4:5 | 'story' Story 9:16
       let pdfFileBlob = null;  // 合併好嘅多頁 PDF（一次過分享／拖入 WhatsApp 用）
       let pdfFileUrl = null;
 
@@ -5030,8 +5082,8 @@
         const c2 = cv.getContext('2d');
         if (!c2) throw new Error('canvas unavailable');
         await page.render({ canvasContext: c2, viewport: vp }).promise;
-        // 落款：黑字印喺白底通告最底，只有 SHARE_CREDIT 一句。見 composePdfImage。
-        return composePdfImage(cv, item, num, pdfDoc.numPages, await badgeOnce());
+        // 通告原頁，唔印落款（見 composePdfImage）。
+        return composePdfImage(cv);
       }
 
       function canvasBlob(canvas, type, quality) {
@@ -5053,6 +5105,18 @@
       async function renderPdfPageBlob(num) {
         const outCv = await renderPdfPageCanvas(num, PDF_PREVIEW_WIDTH);
         return { blob: await canvasBlob(outCv, 'image/png'), name: pdfFileNameFor(num) };
+      }
+
+      // IG POST／Story 版一版：整頁放進白底（唔裁內容，唔印 QR／落款），
+      // 檔名加 -igpost／-story
+      async function renderPdfPageIgPostBlob(num, mode) {
+        const story = mode === 'story';
+        const pageCv = await renderPdfPageCanvas(num, PDF_IMAGE_WIDTH);
+        const outCv = composeIgPostImage(pageCv, item, story ? 'story' : 'feed');
+        return {
+          blob: await canvasBlob(outCv, 'image/png'),
+          name: pdfFileNameFor(num).replace(/\.png$/, story ? '-story.png' : '-igpost.png'),
+        };
       }
 
       // 一版 JPEG（PDF 直接嵌入用：DCTDecode 唔使壓縮庫，瀏覽器原生 toBlob 就得）
@@ -5122,7 +5186,7 @@
           }
           saved++;
         }
-        status.textContent = `✅ 出咗 ${saved} 版（每張都有圖書館落款）。`;
+        status.textContent = `✅ 出咗 ${saved} 版（每張都係通告原頁）。`;
       }
 
       async function renderPdfPage(num) {
@@ -5132,8 +5196,13 @@
         // 之後每次畫完圖都 ReferenceError → 預覽被收埋＋誤報「來源站連唔到」。
         const nav = box.querySelector('[data-role="pdfnav"]');
         const total = pdfDoc.numPages;
-        status.textContent = `畫緊第 ${num} 版（共 ${total} 版）…`;
-        const { blob, name } = await renderPdfPageBlob(num);
+        const modeLabel = pdfMode === 'igpost' ? 'IG POST 版' : (pdfMode === 'story' ? 'Story 版' : '');
+        status.textContent = modeLabel
+          ? `畫緊${modeLabel}第 ${num} 版（共 ${total} 版）…`
+          : `畫緊第 ${num} 版（共 ${total} 版）…`;
+        const { blob, name } = pdfMode === 'page'
+          ? await renderPdfPageBlob(num)
+          : await renderPdfPageIgPostBlob(num, pdfMode);
         if (pdfImgUrl) { try { URL.revokeObjectURL(pdfImgUrl); } catch (_) {} }
         pdfImgUrl = URL.createObjectURL(blob);
         pdfBlob = blob;
@@ -5148,6 +5217,12 @@
         nav.querySelector('[data-act="pdf-next"]').disabled = num >= total;
         // 多版先出「全部版數」「合併成一份 PDF」「一次過分享全部版數」
         const multi = total > 1;
+        const igPostBtn = box.querySelector('[data-role="pdf-igpost"]');
+        igPostBtn.hidden = false;
+        igPostBtn.textContent = pdfMode === 'igpost' ? '📄 返去原版' : '📸 IG POST 版（4:5）';
+        const storyBtn = box.querySelector('[data-role="pdf-story"]');
+        storyBtn.hidden = false;
+        storyBtn.textContent = pdfMode === 'story' ? '📄 返去原版' : '📱 Story 版（9:16）';
         box.querySelector('[data-role="pdfall"]').hidden = !multi;
         box.querySelector('[data-role="pdfmerge"]').hidden = !multi;
         box.querySelector('[data-role="pdfshare"]').textContent = multi ? '📤 分享此版' : '📤 分享圖片';
@@ -5388,6 +5463,20 @@
           const num = pdfPage + (act === 'pdf-next' ? 1 : -1);
           if (num < 1 || num > pdfDoc.numPages) return;
           try { await renderPdfPage(num); } catch (_) { showToast('呢一版畫唔到，試下其他版。'); }
+          return;
+        }
+        if (act === 'pdf-igpost' || act === 'pdf-story') {
+          // IG POST 4:5／Story 9:16／原版切換：整頁放進版面（唔裁）⇄ 原版 A4 頁。
+          // 純本機 canvas，唔經 Vercel；「全部版數」／合併 PDF 照舊用原版。
+          if (!pdfDoc) return;
+          const target = act === 'pdf-igpost' ? 'igpost' : 'story';
+          const prevMode = pdfMode;
+          pdfMode = (pdfMode === target) ? 'page' : target;
+          try { await renderPdfPage(pdfPage); }
+          catch (_) {
+            pdfMode = prevMode;
+            showToast(target === 'story' ? 'Story 版畫唔到，用返原版。' : 'IG POST 版畫唔到，用返原版。');
+          }
           return;
         }
         if (act === 'copy-link') {

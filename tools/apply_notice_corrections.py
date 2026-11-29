@@ -15,6 +15,9 @@ pass. Run after scrape/enrich and before publishing data.
 2026-11-16 再加：元朗西區喺 WordPress 區塊將 `/circular/activity12/13/15-2026.pdf`
 誤植做 `.pdf.pdf`（404），將 cache 兩份副本同 enrich 統一搬返去真單一 `.pdf`
 網址（保留原本入庫日、清走舊 404 錯誤記錄，並為已過 7 日增量窗嘅舊檔補齊欄位）。
+2026-11-28 再加：還原今日（2026-11-29 快照）兩張寫錯標題嘅通告——港島南區主通告
+被同區塊附件「家長同意書 及 報名表」偷咗標題（core.py 已修唔偷隔壁連結）；
+深水埗東區正確列表標題被 PDF 信頭口號取代（enrich.py 已修逐字加倍比對＋口號擋）。
 所有修正都係冪等（每日跑一次都唔會重複寫／重複算）。
 """
 from __future__ import annotations
@@ -36,7 +39,7 @@ from subscription_tagging import extract_subscription_metadata  # noqa: E402
 CACHE_PATH = ROOT / "cache.json"
 ENRICH_PATH = ROOT / "enrich.json"
 # 寫入資料嘅 audit 標記；舊 entry 可能仍帶住舊日期，唔影響規則本身。
-REVIEW_LABEL = "apply_notice_corrections 2026-11-16"
+REVIEW_LABEL = "apply_notice_corrections 2026-11-28"
 
 # Apply to every mirrored copy sharing these exact titles.
 CATEGORY_CORRECTIONS = {
@@ -59,6 +62,9 @@ CATEGORY_CORRECTIONS = {
     "鄧永昌主席領袖木章助學金計劃(25-26年度)",
     "鄧永昌主席領袖木章助學金計劃(2026-27年度)",
     "鄧永昌主席領袖木章助學金計劃(修訂)",
+    # 2026-11-28：深水埗東區 D/04/2026 標題還原後重算分類＝活動（露營）；
+    # 舊標題（信頭口號）曾經連內文「簡介會」被判成訓練。
+    "深東童軍夥伴一帶一玩上山去露營 D/04/2026",
 }
 
 # 2026-11-04：標題被 `--apply-title-fixes` 寫壞嘅通告，還原做列表頁原名。
@@ -80,6 +86,22 @@ TITLE_CORRECTIONS = {
         "鄧永昌主席領袖木章助學金計劃(25-26年度)",
     "https://www.ylw-scout.org.hk/circular/special02-2026.pdf":
         "鄧永昌主席領袖木章助學金計劃(2026-27年度)",
+    # 2026-11-28 用戶報告：今日 3 張通告有 2 張標題錯。
+    # (1) 港島南區「漫遊孫中山史蹟徑」主通告（通告編號 HKS_2026_05_C）被同區塊
+    #     附件連結「家長同意書 及 報名表」偷咗標題——Google Sites 一個區塊有
+    #     「通告下載」主通告 + 「家長同意書 及 報名表」附件兩條 Drive 連結，
+    #     core.infer_listing_title 曾經用 container.select(title_selector) 揀晒
+    #     兩條，generic 標題被濾走之後跌落用附件名。core.py 已修唔偷隔壁連結，
+    #     呢條負責清走已入庫嘅舊 snapshot 記錄（cache 兩份副本＋enrich 同步）。
+    #     注意：附件嗰條（1x5mb…）本身就叫「家長同意書 及 報名表」，唔好改。
+    "https://drive.google.com/file/d/1wY_k_x5plcUnIWgzhHZ8fG-6teNhHcjB/view":
+        "漫遊孫中山史蹟徑",
+    # (2) 深水埗東區 D/04/2026 正確列表標題「深東童軍夥伴一帶一玩上山去露營
+    #     D/04/2026」被 PDF 信頭口號「盡所能為國懷香港 守規律助人惠社群」取代：
+    #     PDF 逐字加倍排版令 substring 對唔上 + 口號排喺欄位之前。enrich.py
+    #     已修逐字加倍比對同口號擋，呢條負責還原已寫壞嘅紀錄。
+    "https://drive.google.com/file/d/1kJb_gzEws_VnvdKL1BLLgqwMLbiqum6w/view":
+        "深東童軍夥伴一帶一玩上山去露營 D/04/2026",
 }
 
 # 2026-11-04 用戶規則：內文「2.1 11至26歲…的童軍、深資童軍或樂行童軍支部

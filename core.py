@@ -547,6 +547,19 @@ def infer_listing_title(anchor: Any, page_soup: BeautifulSoup, config: Dict[str,
         except Exception:
             nodes = []
         for node in nodes:
+            # 2026-11-28：唔好偷隔壁連結嘅標題。港島南區 Google Sites 一個
+            # 區塊有兩條 Drive 連結（「通告下載」主通告 + 「家長同意書 及 報名表」
+            # 附件），title_selector 同 link_selector 一樣都係
+            # a[href*="drive.google.com"]，container.select 會一次過揀晒兩條。
+            # 「通告下載」係 generic 標題被濾走之後，舊版跌落去用第二條
+            # （附件）嘅文字做主通告標題，令「漫遊孫中山史蹟徑」變成
+            # 「家長同意書 及 報名表」。指向唔同 href 嘅 <a> 唔係呢條通告，
+            # 一律跳過；跳過之後會落到下面整段容器文字，抽返「活動名稱」欄位。
+            if getattr(node, 'name', None) == 'a' and node is not anchor:
+                node_href = (node.get('href') or '').strip()
+                anchor_href = (anchor.get('href') or '').strip()
+                if node_href and anchor_href and node_href != anchor_href:
+                    continue
             raw_candidates.append(node.get_text(' ', strip=True) or '')
 
     # 整段容器文字只係無標題欄時嘅最後補救；有標題欄就唔好拼埋日期/受眾欄。

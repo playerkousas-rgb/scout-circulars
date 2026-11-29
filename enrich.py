@@ -63,7 +63,7 @@ warnings.filterwarnings("ignore")
 
 CACHE_FILE = "cache.json"
 ENRICH_FILE = "enrich.json"
-ENRICH_VERSION = "3.12"  # 2026-11-16：禁止分號／逗號／頓號收尾內文子句當標題（元朗西區木章助學金個案）
+ENRICH_VERSION = "3.13"  # 2026-11-28：逐字加倍 PDF 收斂比對＋尾段檔號變體＋信頭口號擋（深水埗東區 D/04/2026 個案）
 # 3.11（2026-11-16）：重複 .pdf.pdf 404 自動退回單一 .pdf 下載、全形＄費用抽取（元朗西區個案）
 # 3.10（2026-11-07）：信頭地址唔可以當 PDF 標題（青衣區取錄通知個案）
 # 3.9（2026-11-04）：標題異體字／資格條款防線、歲數與「支部或以上」對象抽取
@@ -195,6 +195,12 @@ _LETTERHEAD_RE = re.compile(
     r"香港童軍總會|Scout Association|電話|傳真|\bTel\b|\bFax\b|\bE-?mail\b|電郵|"
     r"www\.|https?://|檔號|發文者|受文者|內部傳閱"
 )
+# 2026-11-28：區會信頭下面嘅童軍口號（深水埗東區 D/04/2026 個案：
+# 「盡所能為國懷香港 守規律助人惠社群」）唔係通告標題。佢喺文字層排喺
+# 「致／由／知會」欄位之前，又冇 hint 字眼，舊版 extract_pdf_heading
+# 揀咗佢做第一候選 → 正確列表標題被判 corrected 寫走。真標題唔會
+# 包含呢兩句口號，擋住係安全嘅。
+_MOTTO_RE = re.compile(r"盡所能為國懷香港|守規律助人惠社群")
 _HEADING_SKIP_RE = re.compile(
     r"參加資格|參加對象|報名辦法|報名日期|查詢|備註|^附件|費用[:：]|收費[:：]|"
     # 2026-09-14 加：呢啲係「欄位名」，永遠唔可能係通告標題。之前冇擋住，
@@ -247,6 +253,13 @@ _LEADING_CIRCULAR_CODE_RE = re.compile(
 _DOC_BUNDLE_SUFFIX_RE = re.compile(
     r"(?:通告)?\s*(?:及|暨|連)\s*(?:申請|報名)?(?:表格|表|回條)$"
     r"|\s*[（(](?:通告|申請表格?|報名表格?|附件[一二三四五六七八九十\d]*)[)）]$"
+)
+# 2026-11-28：尾段區會檔號（深水埗東區列表全部都帶，例如「…露營 D/04/2026」
+# 「…嘉年華 D/05/2026」「…選拔賽 04/SSPE/S/2026」）。PDF 內文通常寫做
+# 「編號：D/04/2026」，同標題唔連住，成個列表標題 substring 永遠搵唔到。
+# 同開頭檔號一樣，只喺比對時剝走，顯示標題唔改。
+_TRAILING_CIRCULAR_CODE_RE = re.compile(
+    r"\s+[A-Za-z0-9]{1,4}(?:[/\-_][A-Za-z0-9]{1,6}){1,3}\s*$"
 )
 _CROSS_REF_RE = re.compile(r"請參閱|詳情請|詳見")
 _BRACKET_PAIRS = (("(", ")"), ("[", "]"), ("【", "】"), ("「", "」"), ("『", "』"))
@@ -428,6 +441,9 @@ def extract_pdf_heading(text: str) -> str:
             continue
         if _LETTERHEAD_RE.search(line):
             continue
+        # 2026-11-28：信頭口號唔係標題（深水埗東區 D/04/2026 個案）
+        if _MOTTO_RE.search(line):
+            continue
         if _HEADING_SKIP_RE.search(compact_line):
             continue
         # 2026-10-06：表格列（「13, 17, 20, 23, 31 …」「2026 Oct 10, 11 …」）同
@@ -487,6 +503,9 @@ def heading_looks_like_title(text: str) -> bool:
         return False
     if _LETTERHEAD_RE.search(line):
         return False
+    # 2026-11-28：信頭口號唔可以寫返 cache 做標題（深水埗東區 D/04/2026 個案）
+    if _MOTTO_RE.search(line):
+        return False
     if re.search(r"[|>»«\u3008\u3009]|\d{1,2}\s*月\s*\d{1,2}\s*日|\d{1,2}:\d{2}|\d{3,4}\s*[-–—]\s*\d{3,4}", line):
         return False
     return True
@@ -526,7 +545,32 @@ def title_variants(listing: str) -> list:
         no_bundle = _DOC_BUNDLE_SUFFIX_RE.sub("", item).strip()
         if no_bundle and no_bundle != item:
             _add(no_bundle)
+    # 2026-11-28：尾段檔號（「…露營 D/04/2026」）只喺比對時剝走
+    for item in list(out):
+        no_code = _TRAILING_CIRCULAR_CODE_RE.sub("", item).strip()
+        if no_code and no_code != item and len(no_code) >= 4:
+            _add(no_code)
     return out
+
+
+# 2026-11-28：部分區會 PDF 用「逐字加倍」嘅字型排版（letter-spacing 造成
+# pdfplumber 抽出嚟每隻中文字都重複一次），例如深水埗東區 D/04/2026 嘅
+# 真標題喺文字層係「深深東東童童軍軍夥夥伴伴一一帶帶一一玩玩上上山山去去
+# 露露營營」。直接 substring 比對永遠對唔上，於是正確嘅列表標題被判
+# corrected，再被第一行口號取代。只喺「重複字組夠多」先啟用收斂比對，
+# 正常 PDF 唔受影響；收斂只用嚟比對，唔改顯示標題。
+_DOUBLED_RUN_RE = re.compile(r"(.)\1", re.DOTALL)
+_DOUBLED_RUN_MIN = 5
+
+
+def _collapse_doubled_runs(text: str) -> str:
+    """把連續重複嘅字收斂做一隻（「深深東東」→「深東」）；只供比對用。"""
+    return _DOUBLED_RUN_RE.sub(r"\1", text or "")
+
+
+def _has_doubled_runs(text: str) -> bool:
+    """文字係咪「逐字加倍」排版：重複字組 ≥5 個先當係（正常內文唔會咁多）。"""
+    return len(_DOUBLED_RUN_RE.findall(text or "")) >= _DOUBLED_RUN_MIN
 
 
 def listing_supported_by_pdf(listing: str, pdf_text: str, heading: str = "") -> bool:
@@ -537,6 +581,8 @@ def listing_supported_by_pdf(listing: str, pdf_text: str, heading: str = "") -> 
     搵唔到先至退而用「同 PDF 標題 ≥90% 相似」。
     """
     hay = compact_title(pdf_text)
+    # 2026-11-28：逐字加倍排版嘅 PDF，另備一份收斂咗嘅 haystack 嚟比對。
+    hay_collapsed = _collapse_doubled_runs(hay) if _has_doubled_runs(hay) else ""
     for variant in title_variants(listing):
         needle = compact_title(variant)
         # 2026-11-07：區會列表成日用 4–5 字嘅文件類型名（「取錄通知」「比賽結果」
@@ -545,6 +591,8 @@ def listing_supported_by_pdf(listing: str, pdf_text: str, heading: str = "") -> 
         # cache —— 青衣區兩張取錄通知就係咁變成「香港青衣長康邨康美樓 C301 室」。
         # 4 個中文字已經係完整詞組，唔係單字雜訊；PDF 內文有就維持列表標題。
         if len(needle) >= 4 and needle in hay:
+            return True
+        if hay_collapsed and len(needle) >= 4 and needle in hay_collapsed:
             return True
         if heading and len(needle) >= 6 and title_similarity(variant, heading) >= TITLE_SIMILARITY_THRESHOLD:
             return True

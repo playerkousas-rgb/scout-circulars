@@ -1,4 +1,9 @@
 # ============================================================
+# ⚠️ PAUSED 2026-11-28 (user trial: PDF POST effect).
+# Daily schedule is disabled below — do NOT delete this file.
+# To resume Story auto-publish, uncomment the schedule block.
+# Manual workflow_dispatch still works for one-off previews.
+# ============================================================
 # Daily best-effort Instagram Story + one-day manual previews.
 # One scheduled run at 12:00 HKT (04:00 UTC); no auto retry, backfill, or requeue.
 #
@@ -33,8 +38,9 @@
 name: Instagram Story + Drafts
 
 on:
-  schedule:
-    - cron: "0 4 * * *"
+  # PAUSED 2026-11-28: schedule disabled for PDF POST trial (file kept, not deleted).
+  # schedule:
+  #   - cron: "0 4 * * *"
   workflow_dispatch:
     inputs:
       publish:
