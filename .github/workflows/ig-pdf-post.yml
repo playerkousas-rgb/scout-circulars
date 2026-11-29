@@ -1,0 +1,208 @@
+# ============================================================
+# PDF POST trial (user 2026-11-28): whole PDF first page as IG feed image.
+# No data extraction — any notice with pdf_url qualifies. Daily cap 20;
+# unfinished backlog carries to next days via Supabase state
+# (scout-pdf-post-temp/pdf-post-state.json). Story workflow is paused
+# separately (story-draft.yml schedule disabled, file kept).
+#
+# 20/day note: IG POST and Story are counted separately by Meta. 20/day
+# here is our self-imposed safety cap for feed POSTs (spam/rate-limit
+# headroom), not IG's Story count. Story cap is 5/day (story-draft.yml).
+#
+# Schedule 12:00 HKT (04:00 UTC), same window as Story (after scrape).
+# Publish-mode JPEGs use a dedicated Supabase bucket, deleted after
+# confirmed success; failures expire via cleanup. No Git image commits.
+# ============================================================
+
+name: Instagram PDF POST (Trial)
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Also publish to Instagram (default: preview only)"
+        required: false
+        default: false
+        type: boolean
+      limit:
+        description: "Max posts this run (0 = up to 20/day remaining)"
+        required: false
+        default: 0
+        type: number
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scout-circulars-pdf-post
+  cancel-in-progress: false
+
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      PYTHONUTF8: "1"
+      TZ: "Asia/Hong_Kong"
+      PUBLISH_POSTS: ${{ github.event_name == 'schedule' || inputs.publish }}
+      POST_LIMIT: ${{ inputs.limit || 0 }}
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Load latest complete data snapshot
+        run: python tools/data_snapshot.py load
+
+      - name: Install PDF renderer
+        run: |
+          python -m pip install --disable-pip-version-check PyMuPDF pillow
+
+      - name: Download Supabase backlog state
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+        run: python .github/scripts/pdf_post_storage.py download-state --state "$RUNNER_TEMP/pdf-post-state.json"
+
+      - name: Build PDF POST queue (max 20/day, backlog carryover)
+        id: queue
+        run: |
+          python3 pdf_post_queue.py --state "$RUNNER_TEMP/pdf-post-state.json" --out "$RUNNER_TEMP/pdf-post-queue.json" --limit "$POST_LIMIT"
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          from pathlib import Path
+          q = json.loads(Path(os.environ["RUNNER_TEMP"], "pdf-post-queue.json").read_text(encoding="utf-8"))
+          print(f"today={q['today']}")
+          print(f"count={q['count']}")
+          print(f"backlog_count={q['backlog_count']}")
+          print(f"already_today={q['already_published_today']}")
+          print(f"remaining={q['remaining_today']}")
+          PY
+
+      - name: Validate Instagram publishing configuration
+        if: env.PUBLISH_POSTS == 'true'
+        env:
+          INSTAGRAM_USER_ID: ${{ secrets.INSTAGRAM_USER_ID }}
+          INSTAGRAM_ACCESS_TOKEN: ${{ secrets.INSTAGRAM_ACCESS_TOKEN }}
+          INSTAGRAM_GRAPH_API_BASE: ${{ vars.INSTAGRAM_GRAPH_API_BASE || 'https://graph.facebook.com' }}
+          INSTAGRAM_GRAPH_API_VERSION: ${{ vars.INSTAGRAM_GRAPH_API_VERSION || 'v25.0' }}
+        run: |
+          if [ -z "$INSTAGRAM_USER_ID" ]; then
+            echo "::error::Configure the INSTAGRAM_USER_ID GitHub Actions secret (numeric Instagram professional-account ID)."
+            exit 1
+          fi
+          if [ -z "$INSTAGRAM_ACCESS_TOKEN" ]; then
+            echo "::error::Configure the INSTAGRAM_ACCESS_TOKEN GitHub Actions secret. Do not paste tokens into workflow logs or chat."
+            exit 1
+          fi
+          status=$(curl -sS -o "$RUNNER_TEMP/ig_check.json" -w '%{http_code}' -G \
+            "$INSTAGRAM_GRAPH_API_BASE/$INSTAGRAM_GRAPH_API_VERSION/$INSTAGRAM_USER_ID" \
+            --data-urlencode "fields=id,username" \
+            --data-urlencode "access_token=$INSTAGRAM_ACCESS_TOKEN")
+          if [ "$status" != "200" ]; then
+            echo "::error::Instagram Graph API credential check failed (HTTP $status). Verify INSTAGRAM_USER_ID and INSTAGRAM_ACCESS_TOKEN."
+            cat "$RUNNER_TEMP/ig_check.json" || true
+            exit 1
+          fi
+          username=$(python3 -c "import json,os;print(json.load(open(os.environ['RUNNER_TEMP']+'/ig_check.json')).get('username',''))")
+          echo "✅ Instagram credentials verified for account: @${username}"
+          echo "Instagram credentials verified for account: @${username}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Render PDF first pages as JPEG
+        if: steps.queue.outputs.count != '0'
+        run: |
+          python3 tools/render_pdf_posts.py \
+            --queue "$RUNNER_TEMP/pdf-post-queue.json" \
+            --out "$RUNNER_TEMP/pdf-post-output"
+
+      - name: Upload manual preview (does not publish)
+        if: github.event_name == 'workflow_dispatch' && steps.queue.outputs.count != '0' && env.PUBLISH_POSTS != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pdf-post-preview-${{ steps.queue.outputs.today }}
+          path: ${{ runner.temp }}/pdf-post-output/${{ steps.queue.outputs.today }}/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload temporary JPEGs (never committed to Git)
+        id: temp_images
+        if: steps.queue.outputs.count != '0' && env.PUBLISH_POSTS == 'true'
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+        run: |
+          python .github/scripts/pdf_post_storage.py upload \
+            --manifest "$RUNNER_TEMP/pdf-post-output/${{ steps.queue.outputs.today }}/manifest.json"
+
+      - name: Publish feed POSTs (verified ready, posted once)
+        id: publish
+        if: steps.queue.outputs.count != '0' && env.PUBLISH_POSTS == 'true'
+        env:
+          TODAY: ${{ steps.queue.outputs.today }}
+          POST_IMAGE_BASE_URL: ${{ steps.temp_images.outputs.base_url }}
+          INSTAGRAM_USER_ID: ${{ secrets.INSTAGRAM_USER_ID }}
+          INSTAGRAM_ACCESS_TOKEN: ${{ secrets.INSTAGRAM_ACCESS_TOKEN }}
+          INSTAGRAM_GRAPH_API_BASE: ${{ vars.INSTAGRAM_GRAPH_API_BASE || 'https://graph.facebook.com' }}
+          INSTAGRAM_GRAPH_API_VERSION: ${{ vars.INSTAGRAM_GRAPH_API_VERSION || 'v25.0' }}
+        run: |
+          python3 .github/scripts/publish_instagram_posts.py \
+            --manifest "$RUNNER_TEMP/pdf-post-output/$TODAY/manifest.json" \
+            --base-url "$POST_IMAGE_BASE_URL" \
+            --published-out "$RUNNER_TEMP/published.json"
+
+      - name: Merge published keys into Supabase state
+        if: steps.publish.outcome == 'success' && env.PUBLISH_POSTS == 'true'
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          TODAY: ${{ steps.queue.outputs.today }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          state_path = Path(os.environ["RUNNER_TEMP"], "pdf-post-state.json")
+          pub_path = Path(os.environ["RUNNER_TEMP"], "published.json")
+          state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {"published": [], "daily_counts": {}}
+          published = json.loads(pub_path.read_text(encoding="utf-8")).get("published_keys", []) if pub_path.exists() else []
+          today = os.environ["TODAY"]
+          merged = list(dict.fromkeys((state.get("published") or []) + published))
+          counts = dict(state.get("daily_counts") or {})
+          counts[today] = int(counts.get(today, 0)) + len(published)
+          # Prune daily_counts to last 30 days to keep state small.
+          for k in sorted(counts.keys())[:-30]:
+              counts.pop(k, None)
+          state = {"published": merged, "daily_counts": counts}
+          state_path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+          print(f"State: {len(merged)} total published, {len(published)} today ({counts.get(today, 0)} cumulative today)")
+          PY
+          python .github/scripts/pdf_post_storage.py upload-state --state "$RUNNER_TEMP/pdf-post-state.json"
+
+      - name: Delete temporary images after confirmed successful publication
+        if: steps.publish.outcome == 'success' && steps.temp_images.outputs.prefix != ''
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          POST_PREFIX: ${{ steps.temp_images.outputs.prefix }}
+        run: python .github/scripts/pdf_post_storage.py remove --prefix "$POST_PREFIX"
+
+      - name: Run summary
+        if: always()
+        run: |
+          if [ -z "${{ steps.queue.outputs.count }}" ]; then
+            echo "Queue step did not produce outputs; check the earlier failure log." >> "$GITHUB_STEP_SUMMARY"
+          elif [ "${{ steps.queue.outputs.count }}" = "0" ]; then
+            echo "No unpublished PDF notices; backlog ${{ steps.queue.outputs.backlog_count }}, already today ${{ steps.queue.outputs.already_today }}." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Queued ${{ steps.queue.outputs.count }} PDF POSTs (backlog ${{ steps.queue.outputs.backlog_count }}, already today ${{ steps.queue.outputs.already_today }}, remaining ${{ steps.queue.outputs.remaining }})." >> "$GITHUB_STEP_SUMMARY"
+            if [ "$PUBLISH_POSTS" = "true" ]; then
+              echo "Publish mode; each notice is posted once after image + container verified. Unpublished backlog carries to next day." >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "Preview mode only; no image was published." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
