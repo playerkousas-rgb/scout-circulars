@@ -64,10 +64,16 @@ jobs:
           python -m pip install --disable-pip-version-check PyMuPDF pillow
 
       - name: Download Supabase state (pending carryover)
+        id: state
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
-        run: python .github/scripts/pdf_story_storage.py download-state --state "$RUNNER_TEMP/pdf-story-state.json"
+        run: |
+          if ! python .github/scripts/pdf_story_storage.py download-state --state "$RUNNER_TEMP/pdf-story-state.json"; then
+            echo "::warning::Could not load PDF Story carryover state; continue with today's notices and an empty state. Pending carryover and duplicate protection from earlier runs are unavailable for this run."
+            printf '{"pending": [], "published": [], "daily_counts": {}}' > "$RUNNER_TEMP/pdf-story-state.json"
+            echo "state_fallback=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Build PDF Story queue (today + pending, max 20/day)
         id: queue
@@ -197,6 +203,9 @@ jobs:
       - name: Run summary
         if: always()
         run: |
+          if [ "${{ steps.state.outputs.state_fallback }}" = "true" ]; then
+            echo "⚠️ Supabase carryover state was unavailable; this run continued with today's notices only. Pending carryover and prior-run duplicate protection were unavailable." >> "$GITHUB_STEP_SUMMARY"
+          fi
           if [ -z "${{ steps.queue.outputs.count }}" ]; then
             echo "Queue step did not produce outputs; check the earlier failure log." >> "$GITHUB_STEP_SUMMARY"
           elif [ "${{ steps.queue.outputs.count }}" = "0" ]; then

@@ -114,11 +114,24 @@ def download_state(out_path):
             raw = r.read()
         Path(out_path).write_bytes(raw)
     except HTTPError as exc:
-        if exc.code == 404:
+        # Supabase Storage versions have returned either HTTP 404 or HTTP 400
+        # for a missing object. Treat only an explicit not-found response as
+        # an empty first-run state; other 400s must remain visible failures.
+        body = exc.read(2048).decode('utf-8', errors='replace')
+        detail = body[:1000]
+        not_found = exc.code == 404
+        if exc.code == 400:
+            try:
+                error = json.loads(body)
+            except (json.JSONDecodeError, TypeError):
+                error = {}
+            message = ' '.join(str(error.get(key) or '') for key in ('statusCode', 'error', 'message')).lower()
+            not_found = ('404' in message or 'not found' in message or 'does not exist' in message)
+        if not_found:
             Path(out_path).write_text(json.dumps({'pending': [], 'published': [], 'daily_counts': {}}), encoding='utf-8')
-            print('No existing PDF Story state; starting fresh.')
+            print(f'No existing PDF Story state (Storage HTTP {exc.code}); starting fresh.')
             return
-        raise RuntimeError(f'PDF Story state download failed: HTTP {exc.code}') from None
+        raise RuntimeError(f'PDF Story state download failed: HTTP {exc.code}: {detail}') from None
 
 
 def upload_state(state_path):
