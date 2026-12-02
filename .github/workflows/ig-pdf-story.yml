@@ -1,10 +1,11 @@
 # ============================================================
 # PDF Story trial (user 2026-11-29): whole PDF first page as IG Story.
 # No data extraction — any notice with pdf_url qualifies. Daily cap 20;
-# if cap hit, remainder stays pending in Supabase state
+# scan missed captured dates since last successful checkpoint; if cap hit,
+# remainder stays pending in Supabase state
 # (scout-pdf-story-temp/pdf-story-state.json) and posts tomorrow
-# (user: 怕觸 IG 上限就暫存明天先上). Old pre-today backlog is NOT
-# backfilled; pending only carries today's unfinished forward.
+# (user: 怕觸 IG 上限就暫存明天先上). No full-archive replay: only
+# dates missed since the last checkpoint are caught up; upgrade itself starts today.
 # POST workflow (ig-pdf-post.yml) is paused separately (schedule
 # disabled, file kept). Old poster Story (story-draft.yml) also paused.
 #
@@ -64,18 +65,12 @@ jobs:
           python -m pip install --disable-pip-version-check PyMuPDF pillow
 
       - name: Download Supabase state (pending carryover)
-        id: state
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
-        run: |
-          if ! python .github/scripts/pdf_story_storage.py download-state --state "$RUNNER_TEMP/pdf-story-state.json"; then
-            echo "::warning::Could not load PDF Story carryover state; continue with today's notices and an empty state. Pending carryover and duplicate protection from earlier runs are unavailable for this run."
-            printf '{"pending": [], "published": [], "daily_counts": {}}' > "$RUNNER_TEMP/pdf-story-state.json"
-            echo "state_fallback=true" >> "$GITHUB_OUTPUT"
-          fi
+        run: python .github/scripts/pdf_story_storage.py download-state --state "$RUNNER_TEMP/pdf-story-state.json"
 
-      - name: Build PDF Story queue (today + pending, max 20/day)
+      - name: Build PDF Story queue (missed dates + pending, max 20/day)
         id: queue
         run: |
           python3 pdf_story_queue.py --state "$RUNNER_TEMP/pdf-story-state.json" --out "$RUNNER_TEMP/pdf-story-queue.json" --limit "$STORY_LIMIT"
@@ -84,6 +79,7 @@ jobs:
           from pathlib import Path
           q = json.loads(Path(os.environ["RUNNER_TEMP"], "pdf-story-queue.json").read_text(encoding="utf-8"))
           print(f"today={q['today']}")
+          print(f"scan_start={q['scan_start_date']}")
           print(f"count={q['count']}")
           print(f"pending_count={q['pending_count']}")
           print(f"already_today={q['already_published_today']}")
@@ -161,8 +157,8 @@ jobs:
             --base-url "$STORY_IMAGE_BASE_URL" \
             --published-out "$RUNNER_TEMP/published.json"
 
-      - name: Merge published keys into Supabase state (pending carryover)
-        if: steps.publish.outcome == 'success' && env.PUBLISH_STORIES == 'true'
+      - name: Save published keys and scan checkpoint to Supabase
+        if: env.PUBLISH_STORIES == 'true' && (steps.publish.outcome == 'success' || steps.queue.outputs.count == '0')
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
@@ -186,7 +182,12 @@ jobs:
           counts[today] = int(counts.get(today, 0)) + len(published)
           for k in sorted(counts.keys())[:-30]:
               counts.pop(k, None)
-          state = {"pending": remaining_pending, "published": merged_published, "daily_counts": counts}
+          state = {
+              "pending": remaining_pending,
+              "published": merged_published,
+              "daily_counts": counts,
+              "last_scanned_date": queue.get("scanned_through") or today,
+          }
           state_path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
           print(f"State: {len(merged_published)} total published, {len(published)} today, {len(remaining_pending)} pending for tomorrow")
           PY
@@ -203,8 +204,8 @@ jobs:
       - name: Run summary
         if: always()
         run: |
-          if [ "${{ steps.state.outputs.state_fallback }}" = "true" ]; then
-            echo "⚠️ Supabase carryover state was unavailable; this run continued with today's notices only. Pending carryover and prior-run duplicate protection were unavailable." >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "${{ steps.queue.outputs.scan_start }}" ]; then
+            echo "Scanned captured dates ${{ steps.queue.outputs.scan_start }} through ${{ steps.queue.outputs.today }} (cross-day catch-up)." >> "$GITHUB_STEP_SUMMARY"
           fi
           if [ -z "${{ steps.queue.outputs.count }}" ]; then
             echo "Queue step did not produce outputs; check the earlier failure log." >> "$GITHUB_STEP_SUMMARY"
