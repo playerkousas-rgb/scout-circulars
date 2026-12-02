@@ -6,12 +6,14 @@ any notice with pdf_url qualifies. Daily cap 20 (IG safety headroom);
 if today's notices exceed the cap, the remainder stays pending in
 Supabase state and is posted tomorrow (user: 怕觸 IG 上限就暫存明天先上).
 
-Start point: today's notices only (captured_date == today HKT). Old
-pre-today backlog is NOT backfilled. Pending from yesterday (today's
-unfinished) carries over. State shape (Supabase):
+Start point: scan forward from the persisted last_scanned_date through
+today, so runs delayed across midnight catch notices from skipped days.
+On migration from the older state format, start at today and persist the
+checkpoint; do not replay any pre-upgrade dates. Pending from earlier runs
+still carries over. State shape (Supabase):
   {"pending": [{"key","title","pdf_url","source_site","region","date","captured_date","url"}, ...],
    "published": ["source\\x1furl", ...],
-   "daily_counts": {"YYYY-MM-DD": n}}
+   "daily_counts": {"YYYY-MM-DD": n}, "last_scanned_date": "YYYY-MM-DD"}
 
 stdlib only, no network.
 """
@@ -54,7 +56,8 @@ def notice_key(source_site: str, pdf_url: str) -> str:
     return f"{source_site}\x1f{pdf_url}"
 
 
-def _today_notices(cache: dict, today: str) -> list[dict]:
+def _notices_in_range(cache: dict, start_date: str, today: str) -> list[dict]:
+    """Return eligible PDF notices captured from start_date through today."""
     items: list[dict] = []
     for section, arr in (cache.get("data") or {}).items():
         if not isinstance(arr, list):
@@ -62,7 +65,8 @@ def _today_notices(cache: dict, today: str) -> list[dict]:
         for it in arr:
             if not isinstance(it, dict) or it.get("suppress_notifications"):
                 continue
-            if str(it.get("captured_date") or "")[:10] != today:
+            captured_date = str(it.get("captured_date") or "")[:10]
+            if not (start_date <= captured_date <= today):
                 continue
             source_site = str(it.get("source_site") or section).strip()
             if source_site in TOOLS_SOURCES:
@@ -83,7 +87,7 @@ def _today_notices(cache: dict, today: str) -> list[dict]:
                 "captured_date": str(it.get("captured_date") or "")[:10],
                 "key": notice_key(source_site, pdf_url),
             })
-    items.sort(key=lambda x: (x["date"] or "9999-99-99", x["source_site"], x["title"]))
+    items.sort(key=lambda x: (x["captured_date"] or "9999-99-99", x["date"] or "9999-99-99", x["source_site"], x["title"]))
     return items
 
 
@@ -97,7 +101,16 @@ def build_queue(cache: dict, state: dict | None, today: str, limit: int | None =
     cap = min(limit, remaining) if limit and limit > 0 else remaining
     cap = min(cap, MAX_DAILY_STORIES)
 
-    # Merge today's new notices into pending (deduplicate by key + identity).
+    # A new-format state records the last fully scanned date. On first run
+    # after upgrade, start at today (no historical backfill); after that,
+    # scan every captured date missed since the prior successful checkpoint.
+    last_scanned = str(state.get("last_scanned_date") or "")[:10]
+    if last_scanned:
+        start_date = min((datetime.strptime(last_scanned, "%Y-%m-%d").date() + timedelta(days=1)).isoformat(), today)
+    else:
+        start_date = today
+
+    # Merge missed-date + today's notices into pending (deduplicate by key + identity).
     known_keys = {str(p.get("key") or "") for p in pending} | published
     seen_urls: set[str] = set()
     seen_titles: set[str] = set()
@@ -107,7 +120,7 @@ def build_queue(cache: dict, state: dict | None, today: str, limit: int | None =
             seen_urls.add(u)
         if t:
             seen_titles.add(t)
-    for item in _today_notices(cache, today):
+    for item in _notices_in_range(cache, start_date, today):
         if item["key"] in known_keys:
             continue
         u, t = notice_identity(item)
@@ -125,6 +138,8 @@ def build_queue(cache: dict, state: dict | None, today: str, limit: int | None =
     return {
         "version": 1,
         "today": today,
+        "scan_start_date": start_date,
+        "scanned_through": today,
         "generated_at": generated.strftime("%Y-%m-%d %H:%M:%S %z"),
         "cache_last_updated": cache.get("last_updated") or "",
         "candidate_count": len(pending),
