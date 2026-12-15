@@ -14,6 +14,15 @@ Chrome UA 全部 403，對舊自定 UA／enrich 簡短 UA 就正常）：
 - 403／非 PDF 換下一個 UA 重試，全部 UA 試先算失敗；
 - 全部 403 → transient（聽日重試），唔係 permanent；
 - 404／連線錯誤即刻 raise，唔浪費餘下 UA。
+
+2026-12-16 二次診斷（run 49621734842：UA chain 行咗但 3 個 UA 全 403）：
+第 4 層 Playwright 真 Chromium 兜底（以 mock 測試，sandbox 裝唔到
+browser）：
+- urllib 全滅（403／非 PDF／連線錯誤）→ browser 試一次；
+- browser 攞到真 PDF → 成功（連 403 都救返）；
+- browser 都失敗／返非 PDF → 用返 urllib 最後一個錯誤分類
+  （403＝transient 聽日再試、非 PDF＝permanent 照 park）；
+- 死連結（404/410/超大檔）→ 即停，browser 一次都唔試。
 """
 import importlib.util
 import json
@@ -23,6 +32,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location(
     "render_pdf_stories", Path(__file__).parent / "tools/render_pdf_stories.py"
@@ -85,6 +95,9 @@ class _Handler(BaseHTTPRequestHandler):
         elif self.path == "/ua-all-403.pdf":
             # 模擬 scout.org.hk run #16：全部 UA 都 403 → transient。
             self.send_error(403, "Forbidden")
+        elif self.path == "/html-always":
+            # 任何 UA 都返 HTML（ekr 模式）→ urllib 鏈全滅先靠 browser。
+            self._send_html(b"<html><body>js challenge</body></html>")
         elif self.path == "/missing":
             self.send_error(404, "Not Found")
         else:
@@ -162,6 +175,58 @@ class RenderPdfStoriesTests(unittest.TestCase):
         self.assertTrue(ctx.exception.permanent)
         self.assertFalse(ctx.exception.ua_retryable)
         self.assertEqual(len(_Handler.UA_LOG), 1)  # 死連結唔浪費餘下 UA
+
+    # --- 第 4 層 browser fallback（12-16 二次診斷：3 UA 全 403） ---
+    def test_browser_fallback_rescues_all_ua_403(self):
+        _Handler.UA_LOG.clear()
+        with mock.patch.object(
+            render, "_fetch_via_browser", return_value=_sample_pdf()
+        ) as browser:
+            data = render.fetch_pdf(f"{self.base}/ua-all-403.pdf", timeout=5)
+        self.assertTrue(data.startswith(b"%PDF"))
+        self.assertEqual(len(_Handler.UA_LOG), 3)  # urllib 3 個 UA 都試過先去 browser
+        browser.assert_called_once()
+        self.assertTrue(browser.call_args[0][0].endswith("/ua-all-403.pdf"))
+
+    def test_browser_fallback_failure_keeps_transient_403(self):
+        _Handler.UA_LOG.clear()
+        with mock.patch.object(
+            render, "_fetch_via_browser", side_effect=RuntimeError("launch failed")
+        ) as browser:
+            with self.assertRaises(render.FetchError) as ctx:
+                render.fetch_pdf(f"{self.base}/ua-all-403.pdf", timeout=5)
+        self.assertFalse(ctx.exception.permanent)  # 瀏覽器都失敗 → 聽日重試
+        self.assertIn("403", str(ctx.exception))
+        browser.assert_called_once()
+
+    def test_browser_fallback_rescues_non_pdf_chain(self):
+        # 全部 UA 返 HTML（ekr 模式）；真瀏覽器攞到真 PDF → 照出。
+        _Handler.UA_LOG.clear()
+        with mock.patch.object(render, "_fetch_via_browser", return_value=_sample_pdf()):
+            data = render.fetch_pdf(f"{self.base}/html-always", timeout=5)
+        self.assertTrue(data.startswith(b"%PDF"))
+        self.assertEqual(len(_Handler.UA_LOG), 3)
+
+    def test_browser_non_pdf_keeps_permanent_classification(self):
+        # 瀏覽器都只攞到 HTML → 用返 urllib 分類（非 PDF = permanent 照 park）。
+        with mock.patch.object(
+            render, "_fetch_via_browser", return_value=b"<html>wall</html>"
+        ):
+            with self.assertRaises(render.FetchError) as ctx:
+                render.fetch_pdf(f"{self.base}/html-always", timeout=5)
+        self.assertTrue(ctx.exception.permanent)
+
+    def test_browser_not_called_for_dead_link(self):
+        with mock.patch.object(render, "_fetch_via_browser") as browser:
+            with self.assertRaises(render.FetchError):
+                render.fetch_pdf(f"{self.base}/missing")
+        browser.assert_not_called()
+
+    def test_browser_fallback_on_connection_error(self):
+        # 連線層錯誤都值得試真瀏覽器（TLS 指紋／協商唔同）。
+        with mock.patch.object(render, "_fetch_via_browser", return_value=_sample_pdf()):
+            data = render.fetch_pdf("http://127.0.0.1:9/nope.pdf", timeout=2)
+        self.assertTrue(data.startswith(b"%PDF"))
 
     # --- rendering ------------------------------------------------------------
     def test_render_first_page_is_story_jpeg(self):

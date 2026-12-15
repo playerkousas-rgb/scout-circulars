@@ -64,6 +64,16 @@ jobs:
         run: |
           python -m pip install --disable-pip-version-check PyMuPDF pillow
 
+      # 第 4 層 fetch 兜底：真 Chromium（scout.org.hk 對 Python TLS 指紋
+      # 連 3 個 UA 都 403，見 render_pdf_stories docstring 12-16 二次診斷）。
+      # continue-on-error —— 裝唔到都唔阻住 render，只係冇 browser
+      # fallback（行為等同冇呢層）。
+      - name: Install browser fallback (optional)
+        continue-on-error: true
+        run: |
+          python -m pip install --disable-pip-version-check playwright
+          python -m playwright install chromium
+
       - name: Download Supabase state (pending carryover)
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
