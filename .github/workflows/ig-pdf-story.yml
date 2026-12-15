@@ -116,11 +116,13 @@ jobs:
           echo "Instagram credentials verified for account: @${username}" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Render PDF first pages as Story JPEG
+        id: render
         if: steps.queue.outputs.count != '0'
         run: |
           python3 tools/render_pdf_stories.py \
             --queue "$RUNNER_TEMP/pdf-story-queue.json" \
-            --out "$RUNNER_TEMP/pdf-story-output"
+            --out "$RUNNER_TEMP/pdf-story-output" \
+            --failures-out "$RUNNER_TEMP/render-failures.json"
 
       - name: Upload manual preview (does not publish)
         if: github.event_name == 'workflow_dispatch' && steps.queue.outputs.count != '0' && env.PUBLISH_STORIES != 'true'
@@ -133,7 +135,9 @@ jobs:
 
       - name: Upload temporary JPEGs (never committed to Git)
         id: temp_images
-        if: steps.queue.outputs.count != '0' && env.PUBLISH_STORIES == 'true'
+        # 2026-12-15：render 全數失敗（0 張）時唔好 upload/publish，
+        # 但下面嘅 save step 照樣會行（park 壞 item + 推進 checkpoint）。
+        if: steps.queue.outputs.count != '0' && steps.render.outcome == 'success' && steps.render.outputs.rendered_count != '0' && env.PUBLISH_STORIES == 'true'
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
@@ -143,7 +147,7 @@ jobs:
 
       - name: Publish PDF Stories (verified ready, posted once)
         id: publish
-        if: steps.queue.outputs.count != '0' && env.PUBLISH_STORIES == 'true'
+        if: steps.queue.outputs.count != '0' && steps.render.outcome == 'success' && steps.render.outputs.rendered_count != '0' && env.PUBLISH_STORIES == 'true'
         env:
           TODAY: ${{ steps.queue.outputs.today }}
           STORY_IMAGE_BASE_URL: ${{ steps.temp_images.outputs.base_url }}
@@ -158,7 +162,11 @@ jobs:
             --published-out "$RUNNER_TEMP/published.json"
 
       - name: Save published keys and scan checkpoint to Supabase
-        if: env.PUBLISH_STORIES == 'true' && (steps.publish.outcome == 'success' || steps.queue.outputs.count == '0')
+        # 2026-12-15：!cancelled() + queue 成功就算數——render／upload／
+        # publish 部分失敗都要照 save，否則（a）checkpoint 永遠唔推進、
+        # （b）已出咗嘅 key 會聽日重出。壞 item（permanent render 失敗）
+        # 落 state.failed park 走，transient 失敗留喺 pending 聽日重試。
+        if: ${{ !cancelled() && env.PUBLISH_STORIES == 'true' && steps.queue.outcome == 'success' }}
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
@@ -170,13 +178,20 @@ jobs:
           state_path = Path(os.environ["RUNNER_TEMP"], "pdf-story-state.json")
           queue_path = Path(os.environ["RUNNER_TEMP"], "pdf-story-queue.json")
           pub_path = Path(os.environ["RUNNER_TEMP"], "published.json")
+          fail_path = Path(os.environ["RUNNER_TEMP"], "render-failures.json")
           state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {"pending": [], "published": [], "daily_counts": {}}
           queue = json.loads(queue_path.read_text(encoding="utf-8")) if queue_path.exists() else {}
           published = json.loads(pub_path.read_text(encoding="utf-8")).get("published_keys", []) if pub_path.exists() else []
+          failures = json.loads(fail_path.read_text(encoding="utf-8")) if fail_path.exists() else []
           today = os.environ["TODAY"]
           pending_all = queue.get("pending_all") or state.get("pending") or []
-          # Remove published from pending; keep remainder for tomorrow.
-          remaining_pending = [p for p in pending_all if str(p.get("key") or "") not in set(published)]
+          published_set = set(published)
+          # Park permanently-unfetchable PDFs; transient failures stay pending.
+          parked = {str(f.get("key") or "") for f in failures if f.get("permanent") and str(f.get("key") or "")}
+          failed_keys = {str(k) for k in (state.get("failed") or [])} | parked
+          remaining_pending = [p for p in pending_all
+                               if str(p.get("key") or "") not in published_set
+                               and str(p.get("key") or "") not in failed_keys]
           merged_published = list(dict.fromkeys((state.get("published") or []) + published))
           counts = dict(state.get("daily_counts") or {})
           counts[today] = int(counts.get(today, 0)) + len(published)
@@ -186,10 +201,11 @@ jobs:
               "pending": remaining_pending,
               "published": merged_published,
               "daily_counts": counts,
+              "failed": sorted(failed_keys),
               "last_scanned_date": queue.get("scanned_through") or today,
           }
           state_path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
-          print(f"State: {len(merged_published)} total published, {len(published)} today, {len(remaining_pending)} pending for tomorrow")
+          print(f"State: {len(merged_published)} total published, {len(published)} today, {len(remaining_pending)} pending for tomorrow, {len(failed_keys)} parked")
           PY
           python .github/scripts/pdf_story_storage.py upload-state --state "$RUNNER_TEMP/pdf-story-state.json"
 
@@ -204,6 +220,20 @@ jobs:
       - name: Run summary
         if: always()
         run: |
+          if [ -f "$RUNNER_TEMP/render-failures.json" ]; then
+            python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY" || true
+          import json, os
+          from pathlib import Path
+          p = Path(os.environ["RUNNER_TEMP"], "render-failures.json")
+          fs = json.loads(p.read_text(encoding="utf-8")) if p.exists() else []
+          if fs:
+              perm = sum(1 for f in fs if f.get("permanent"))
+              print(f"Render failures: {len(fs)} ({perm} parked as permanently unfetchable, {len(fs) - perm} retrying tomorrow).")
+              for f in fs:
+                  mark = "parked" if f.get("permanent") else "retry"
+                  print(f"- {f.get('title')}: {f.get('error')} ({mark})")
+          PY
+          fi
           if [ -n "${{ steps.queue.outputs.scan_start }}" ]; then
             echo "Scanned captured dates ${{ steps.queue.outputs.scan_start }} through ${{ steps.queue.outputs.today }} (cross-day catch-up)." >> "$GITHUB_STEP_SUMMARY"
           fi

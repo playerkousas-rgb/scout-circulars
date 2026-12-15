@@ -6,13 +6,21 @@ any notice with pdf_url qualifies. Daily cap 20 (IG safety headroom);
 if today's notices exceed the cap, the remainder stays pending in
 Supabase state and is posted tomorrow (user: 怕觸 IG 上限就暫存明天先上).
 
-Start point: scan forward from the persisted last_scanned_date through
-today, so runs delayed across midnight catch notices from skipped days.
+Start point: scan forward from the persisted last_scanned_date **inclusive**
+through today, so (a) runs delayed across midnight catch notices from skipped
+days, and (b) notices the daily scrape adds with captured_date = the checkpoint
+day AFTER that day's story run are not permanently skipped (2026-12-15 fix:
+7 notices captured 2026-12-12 were never queued under the old exclusive +1
+start because the scrape runs ~14:00-21:00 HKT, after the ~00:00-04:00 HKT
+story run). Re-scanning the checkpoint day is idempotent: published and
+pending keys dedup, and state["failed"] keys (parked permanently-unfetchable
+PDFs, e.g. hkscout-ekr.org wpdmdl HTML interstitials) are never requeued.
 On migration from the older state format, start at today and persist the
 checkpoint; do not replay any pre-upgrade dates. Pending from earlier runs
 still carries over. State shape (Supabase):
   {"pending": [{"key","title","pdf_url","source_site","region","date","captured_date","url"}, ...],
    "published": ["source\\x1furl", ...],
+   "failed": ["source\\x1furl", ...],
    "daily_counts": {"YYYY-MM-DD": n}, "last_scanned_date": "YYYY-MM-DD"}
 
 stdlib only, no network.
@@ -94,7 +102,13 @@ def _notices_in_range(cache: dict, start_date: str, today: str) -> list[dict]:
 def build_queue(cache: dict, state: dict | None, today: str, limit: int | None = None) -> dict:
     state = state or {}
     published: set[str] = set(state.get("published") or [])
-    pending: list[dict] = list(state.get("pending") or [])
+    # 2026-12-15：park 咗嘅永久壞連結（state.failed）唔可以再入 queue——
+    # 否則一條壞 item 霸住個 queue 就會重演 12-12 起嘅全面停擺。
+    failed_keys: set[str] = {str(k) for k in (state.get("failed") or []) if str(k).strip()}
+    pending: list[dict] = [
+        p for p in (state.get("pending") or [])
+        if str(p.get("key") or "") not in failed_keys
+    ]
     daily_counts: dict = state.get("daily_counts") or {}
     already_today = int(daily_counts.get(today, 0) or 0)
     remaining = max(0, MAX_DAILY_STORIES - already_today)
@@ -103,15 +117,18 @@ def build_queue(cache: dict, state: dict | None, today: str, limit: int | None =
 
     # A new-format state records the last fully scanned date. On first run
     # after upgrade, start at today (no historical backfill); after that,
-    # scan every captured date missed since the prior successful checkpoint.
+    # scan every captured date since the prior checkpoint, inclusive.
+    # 2026-12-15：inclusive（唔再 +1 日）——scrape 每日喺 story run 之後先
+    # 寫入當日 captured_date，exclusive start 會令嗰日嘅通告永久消失；
+    # 重掃 checkpoint 日靠 published／pending key 去重，唔會重複出帖。
     last_scanned = str(state.get("last_scanned_date") or "")[:10]
     if last_scanned:
-        start_date = min((datetime.strptime(last_scanned, "%Y-%m-%d").date() + timedelta(days=1)).isoformat(), today)
+        start_date = min(last_scanned, today)
     else:
         start_date = today
 
     # Merge missed-date + today's notices into pending (deduplicate by key + identity).
-    known_keys = {str(p.get("key") or "") for p in pending} | published
+    known_keys = {str(p.get("key") or "") for p in pending} | published | failed_keys
     seen_urls: set[str] = set()
     seen_titles: set[str] = set()
     for p in pending:
