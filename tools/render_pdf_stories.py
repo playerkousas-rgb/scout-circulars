@@ -38,6 +38,19 @@ Python TLS 指紋 + 冇 sec-ch-ua/sec-fetch header」＝典型假瀏覽器 WAF
      要求完整瀏覽器 UA）。
 連線層錯誤（DNS/連不上/timeout）唔受 UA 影響，唔重試即刻記 transient，
 避免單一死 host 拖慢成個 run。
+
+2026-12-16 二次診斷（run 49621734842 @ 19:00 UTC，headSha 3f38586 已含
+UA chain）：3 個 UA 對 scout.org.hk **全部 403** —— 封鎖根本唔係 UA
+字串，係 TLS 指紋／雲端 IP 特徵層面（12-12 同 UA 同 runner 成功、
+12-16 全滅，中間 WAF 改規則或者 IP 被標）。
+第 4 層兜底：Playwright 真 Chromium fetch（真 JA3、真 sec-ch-ua/
+sec-fetch headers，同 scrape.yml 日日用緊嘅瀏覽器同款）。urllib 鏈
+所有 retryable 失敗（403 全滅／非 PDF 全滅／連線層錯誤）之後先試；
+死連結（404/410/超大檔）仍然即停唔浪費。瀏覽器攞到非 PDF 或者都
+失敗 → 用返 urllib 最後一個錯誤分類（403＝transient 聽日再試、
+非 PDF＝permanent 照 park）。workflow 有「Install browser fallback
+(optional)」step（continue-on-error —— 裝唔到都唔阻住 render，只係
+冇呢層，行為等同之前）。
 """
 from __future__ import annotations
 
@@ -163,6 +176,34 @@ def _fetch_once(direct: str, original_url: str, headers: dict, timeout: int) -> 
     return data
 
 
+def _fetch_via_browser(url: str, timeout: int = 60) -> bytes:
+    """第 4 層：真 Chromium fetch（見 docstring 12-16 二次診斷）。
+
+    headless Chromium 冇 PDF viewer，導航到 PDF URL 會觸發 download
+    event；download 會令 page.goto 以 net::ERR_ABORTED 收場——預期之內，
+    結果由 expect_download 攞。
+    """
+    from playwright.sync_api import sync_playwright
+
+    ms = min(timeout, 30) * 1000
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        try:
+            page = browser.new_context(accept_downloads=True).new_page()
+            with page.expect_download(timeout=ms) as download_info:
+                try:
+                    page.goto(url, wait_until="commit", timeout=ms)
+                except Exception as exc:
+                    message = str(exc)
+                    if "ERR_ABORTED" not in message and "Download" not in message:
+                        # 真導航錯誤（DNS/連線）→ 即刻失效，唔好等足 timeout。
+                        raise
+            data = Path(download_info.value.path()).read_bytes()
+        finally:
+            browser.close()
+    return data
+
+
 def fetch_pdf(url: str, timeout: int = 60) -> bytes:
     direct = drive_direct_url(url)
     _p = urlsplit(direct)
@@ -174,8 +215,12 @@ def fetch_pdf(url: str, timeout: int = 60) -> bytes:
             return _fetch_once(direct, url, headers, timeout)
         except FetchError as exc:
             last_error = exc
-            if not exc.ua_retryable:
+            if exc.permanent and not exc.ua_retryable:
+                # 404/410/超大檔：死連結，換 UA 同換瀏覽器都冇意義 → 即停。
                 raise
+            if not exc.ua_retryable:
+                # 連線層錯誤：換 UA 冇用，但真瀏覽器 TLS 指紋唔同 → 跳去 browser。
+                break
             if attempt < len(FETCH_HEADER_SETS):
                 next_ua = str(FETCH_HEADER_SETS[attempt].get("User-Agent") or "")[:40]
                 print(
@@ -183,6 +228,29 @@ def fetch_pdf(url: str, timeout: int = 60) -> bytes:
                     f"({exc}) — retrying with UA#{attempt + 1} ({next_ua}…)",
                     file=sys.stderr,
                 )
+    # 第 4 層：真 Chromium。urllib 全部 retryable 失敗（403 全滅／非 PDF
+    # 全滅／連線層錯誤）先試；失敗就用返 urllib 最後一個錯誤做分類。
+    try:
+        data = _fetch_via_browser(direct, timeout)
+        if len(data) > MAX_PDF_BYTES:
+            raise FetchError(
+                f"PDF exceeds {MAX_PDF_BYTES // 1048576}MB cap: {url}",
+                permanent=True,
+            )
+        if data.startswith(b"%PDF"):
+            print(f"✅ browser fallback fetched {len(data)} bytes: {url}", file=sys.stderr)
+            return data
+        print(
+            f"⚠️ browser fallback got non-PDF ({len(data)} bytes) — using chain error instead",
+            file=sys.stderr,
+        )
+    except FetchError:
+        raise
+    except Exception as exc:
+        print(
+            f"⚠️ browser fallback failed: {exc} — using chain error instead",
+            file=sys.stderr,
+        )
     raise last_error if last_error else RuntimeError(f"PDF fetch failed: {url}")
 
 
