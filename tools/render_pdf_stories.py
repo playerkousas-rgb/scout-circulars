@@ -12,19 +12,32 @@ CLI: --queue pdf-story-queue.json --out output [--failures-out failures.json]
 產物：output/<today>/NN_<hash>.jpg + manifest.json
 
 2026-12-15 deadlock fix（用戶回報「11 號之後 STORY 冇再出過」）：
-hkscout-ekr.org 嘅 `?wpdmdl=` 下載連結對舊自定 UA
-（scout-circulars-pdf-story/1.0）回 200 + HTML 唔係 PDF，對瀏覽器 UA
-就正常返。當嗰條壞 item 唯一霸住 queue，舊版 render 全數失敗 →
-exit 1 → publish／state save 全部 skip → checkpoint 永遠唔推進 →
-同一條 item 日日重複、一張 Story 都出唔到（2026-12-12 起卡死）。
-三道修正：
-1. fetch 改用瀏覽器 UA＋Accept application/pdf（好大機會直接修好 ekr）；
-2. 失敗分類 permanent（404/410/400、非 PDF 內容、超大檔）versus
+hkscout-ekr.org 嘅 `?wpdmdl=` 下載連結對自定 UA
+（scout-circulars-pdf-story/1.0）回 200 + HTML 唔係 PDF。當嗰條壞
+item 唯一霸住 queue，舊版 render 全數失敗 → exit 1 → publish／
+state save 全部 skip → checkpoint 永遠唔推進 → 同一條 item 日日重複、
+一張 Story 都出唔到（2026-12-12 起卡死）。三道修正：
+1. 失敗分類 permanent（404/410/400、非 PDF 內容、超大檔）versus
    transient（連線、timeout、403/429/5xx）；permanent 嘅 key 寫入
    --failures-out，由 workflow 落 state.failed「park」走，唔再霸 queue；
-3. 逐項失敗照舊繼續處理其餘 item，完成迴圈就 exit 0（manifest 一定會寫），
+2. 逐項失敗照舊繼續處理其餘 item，完成迴圈就 exit 0（manifest 一定會寫），
    等 workflow 可以照常 publish 已出到嘅圖同 save state——任何單一壞連結
    都唔可以再令成條 pipeline 停擺。GITHUB_OUTPUT 會寫 rendered_count。
+
+2026-12-16 UA fallback chain（run #16 診斷：7 條 scout.org.hk PDF 全部
+即時 HTTP 403）：同一 runner、同一 urllib，① 舊自定 UA（12-12 04:28
+run #12 出 KT91 實證）② enrich 簡短 UA（12-12 05:07 抽到 deadline
+實證）都攞到同一批檔案，只有完整 Chrome UA 會 403——「完整瀏覽器字串 +
+Python TLS 指紋 + 冇 sec-ch-ua/sec-fetch header」＝典型假瀏覽器 WAF
+特徵。修法：fetch 改做 UA fallback chain，遇 403/429/5xx/非 PDF 就
+順次換下一個 UA 重試（最多 3 個），全部唔得先按最後錯誤分類：
+  ① 舊自定 UA — 本 workflow 成個歷史（11-29 至 12-12）都用佢，全 host 實證；
+  ② enrich.py 簡短 UA — 12-12 runner 實證攞到 scout.org.hk PDF；
+  ③ 完整 Chrome UA — 12-16 對 krscout/tme/twd 等 host 有效，但對
+     scout.org.hk 會 403，只做最後 fallback（亦方便日後有 host 真係
+     要求完整瀏覽器 UA）。
+連線層錯誤（DNS/連不上/timeout）唔受 UA 影響，唔重試即刻記 transient，
+避免單一死 host 拖慢成個 run。
 """
 from __future__ import annotations
 
@@ -51,25 +64,42 @@ RENDER_ZOOM = 3.0
 MAX_PDF_BYTES = 20 * 1024 * 1024
 JPEG_QUALITY = 92
 
-# 2026-12-15：瀏覽器 UA — wpdmdl 下載站對自定 UA 回 HTML 假 200。
-FETCH_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    ),
-    "Accept": "text/html,application/pdf,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "en-HK,en;q=0.9,zh-HK;q=0.8,zh;q=0.7",
-}
+# 2026-12-15 首版：單一完整 Chrome UA → 12-16 run #16 證實會令
+# scout.org.hk 403，改成 fallback chain（見 docstring ①②③ 次序）。
+_ACCEPT = "text/html,application/pdf,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+FETCH_HEADER_SETS = [
+    {
+        "User-Agent": "scout-circulars-pdf-story/1.0",
+        "Accept": "application/pdf,*/*",
+    },
+    {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Accept": _ACCEPT,
+    },
+    {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept": _ACCEPT,
+        "Accept-Language": "en-HK,en;q=0.9,zh-HK;q=0.8,zh;q=0.7",
+    },
+]
 # 明確死連結／死內容 → park 咗佢，唔好日日重試兼霸住 queue。
 PERMANENT_HTTP_CODES = {400, 404, 405, 410, 451}
 
 
 class FetchError(RuntimeError):
-    """Fetch 失敗，帶 permanent/transient 分類（permanent 會被 park）。"""
+    """Fetch 失敗。
 
-    def __init__(self, message: str, *, permanent: bool):
+    permanent：死內容／死連結（換 UA 都冇用）→ workflow 會 park 走。
+    ua_retryable：換 UA 有機會成功（403/429/5xx/非 PDF）→ chain 會再試。
+    """
+
+    def __init__(self, message: str, *, permanent: bool, ua_retryable: bool = False):
         super().__init__(message)
         self.permanent = permanent
+        self.ua_retryable = ua_retryable
 
 
 def notice_id(source_site: str, pdf_url: str) -> str:
@@ -92,31 +122,68 @@ def drive_direct_url(url: str) -> str:
     return url
 
 
+def _fetch_once(direct: str, original_url: str, headers: dict, timeout: int) -> bytes:
+    """單次 fetch。
+
+    HTTP 層／非 PDF 錯誤標 ua_retryable（換 UA 可能得）；
+    連線層／超大檔唔受 UA 影響，即刻 raise。
+    """
+    req = Request(direct, headers=dict(headers))
+    try:
+        with urlopen(req, timeout=timeout) as resp:
+            data = resp.read(MAX_PDF_BYTES + 1)
+    except HTTPError as exc:
+        permanent = exc.code in PERMANENT_HTTP_CODES
+        raise FetchError(
+            f"PDF fetch HTTP {exc.code}: {original_url}",
+            permanent=permanent,
+            ua_retryable=not permanent,
+        ) from exc
+    except (URLError, TimeoutError, OSError) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise FetchError(
+            f"PDF fetch failed: {reason} ({original_url})",
+            permanent=False,
+            ua_retryable=False,
+        ) from exc
+    if len(data) > MAX_PDF_BYTES:
+        raise FetchError(
+            f"PDF exceeds {MAX_PDF_BYTES // 1048576}MB cap: {original_url}",
+            permanent=True,
+            ua_retryable=False,
+        )
+    if not data.startswith(b"%PDF"):
+        # 200 + 非 PDF（HTML 中間頁／bot wall）：換下一個 UA 再試；
+        # 全部 UA 都係咁 → 最後一次 raise 帶 permanent=True 會被 park。
+        raise FetchError(
+            f"Response is not PDF data: {original_url}",
+            permanent=True,
+            ua_retryable=True,
+        )
+    return data
+
+
 def fetch_pdf(url: str, timeout: int = 60) -> bytes:
     direct = drive_direct_url(url)
     _p = urlsplit(direct)
     _quoted_path = quote(_p.path, safe="/%:@&=+$,~")
     direct = _p._replace(path=_quoted_path).geturl()
-    req = Request(direct, headers=dict(FETCH_HEADERS))
-    try:
-        with urlopen(req, timeout=timeout) as resp:
-            data = resp.read(MAX_PDF_BYTES + 1)
-    except HTTPError as exc:
-        raise FetchError(
-            f"PDF fetch HTTP {exc.code}: {url}",
-            permanent=exc.code in PERMANENT_HTTP_CODES,
-        ) from exc
-    except (URLError, TimeoutError, OSError) as exc:
-        reason = getattr(exc, "reason", exc)
-        raise FetchError(f"PDF fetch failed: {reason} ({url})", permanent=False) from exc
-    if len(data) > MAX_PDF_BYTES:
-        raise FetchError(
-            f"PDF exceeds {MAX_PDF_BYTES // 1048576}MB cap: {url}", permanent=True
-        )
-    if not data.startswith(b"%PDF"):
-        # 200 + 非 PDF（HTML 中間頁／bot wall）：換過 UA 都係咁就即係死連結。
-        raise FetchError(f"Response is not PDF data: {url}", permanent=True)
-    return data
+    last_error: FetchError | None = None
+    for attempt, headers in enumerate(FETCH_HEADER_SETS, 1):
+        try:
+            return _fetch_once(direct, url, headers, timeout)
+        except FetchError as exc:
+            last_error = exc
+            if not exc.ua_retryable:
+                raise
+            if attempt < len(FETCH_HEADER_SETS):
+                next_ua = str(FETCH_HEADER_SETS[attempt].get("User-Agent") or "")[:40]
+                print(
+                    f"⚠️ fetch attempt {attempt}/{len(FETCH_HEADER_SETS)} failed "
+                    f"({exc}) — retrying with UA#{attempt + 1} ({next_ua}…)",
+                    file=sys.stderr,
+                )
+    raise last_error if last_error else RuntimeError(f"PDF fetch failed: {url}")
 
 
 def render_first_page_jpeg(pdf_bytes: bytes) -> bytes:

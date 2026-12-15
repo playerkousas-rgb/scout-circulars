@@ -7,6 +7,13 @@
   failures 文件照寫、GITHUB_OUTPUT 寫 rendered_count——咁 workflow 先
   可以行到 publish／state save，唔會再重演 12-12 起嘅全面停擺。
   渲染本身（PyMuPDF）以本地產生嘅 PDF 測試。
+
+2026-12-16 UA fallback chain 回歸鎖（run #16：scout.org.hk 對完整
+Chrome UA 全部 403，對舊自定 UA／enrich 簡短 UA 就正常）：
+- 首個 fetch 一定用已實證嘅舊自定 UA；
+- 403／非 PDF 換下一個 UA 重試，全部 UA 試先算失敗；
+- 全部 403 → transient（聽日重試），唔係 permanent；
+- 404／連線錯誤即刻 raise，唔浪費餘下 UA。
 """
 import importlib.util
 import json
@@ -39,21 +46,45 @@ def _sample_pdf() -> bytes:
 
 
 class _Handler(BaseHTTPRequestHandler):
+    UA_LOG: list = []  # 每個成功到達 do_GET 嘅請求 UA（測試會 clear）
+
+    def _send_pdf(self):
+        body = _sample_pdf()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/pdf")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_html(self, body: bytes):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):  # noqa: N802
+        ua = self.headers.get("User-Agent", "")
+        _Handler.UA_LOG.append(ua)
         if self.path == "/ok.pdf":
-            body = _sample_pdf()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/pdf")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self._send_pdf()
         elif self.path == "/interstitial":
-            body = b"<html><body>Download will start shortly...</body></html>"
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self._send_html(b"<html><body>Download will start shortly...</body></html>")
+        elif self.path == "/ua-blocked-old.pdf":
+            # 模擬「自定 UA 被封、其他 UA 得」→ 必須 fallback 先攞到。
+            if "scout-circulars-pdf-story" in ua:
+                self.send_error(403, "Forbidden")
+            else:
+                self._send_pdf()
+        elif self.path == "/html-then-pdf":
+            # 第一個 UA 返 HTML 假 200（ekr 模式）→ 非 PDF 觸發 retry。
+            if "scout-circulars-pdf-story" in ua:
+                self._send_html(b"<html><body>js challenge</body></html>")
+            else:
+                self._send_pdf()
+        elif self.path == "/ua-all-403.pdf":
+            # 模擬 scout.org.hk run #16：全部 UA 都 403 → transient。
+            self.send_error(403, "Forbidden")
         elif self.path == "/missing":
             self.send_error(404, "Not Found")
         else:
@@ -97,6 +128,40 @@ class RenderPdfStoriesTests(unittest.TestCase):
         with self.assertRaises(render.FetchError) as ctx:
             render.fetch_pdf("http://127.0.0.1:9/never-listens.pdf", timeout=2)
         self.assertFalse(ctx.exception.permanent)
+
+    # --- UA fallback chain（2026-12-16 run #16：scout.org.hk 403 回歸） ---
+    def test_fetch_primary_ua_is_the_proven_legacy_one(self):
+        _Handler.UA_LOG.clear()
+        render.fetch_pdf(f"{self.base}/ok.pdf")
+        self.assertEqual(_Handler.UA_LOG, ["scout-circulars-pdf-story/1.0"])
+
+    def test_fetch_falls_back_to_next_ua_on_403(self):
+        _Handler.UA_LOG.clear()
+        data = render.fetch_pdf(f"{self.base}/ua-blocked-old.pdf")
+        self.assertTrue(data.startswith(b"%PDF"))
+        self.assertEqual(len(_Handler.UA_LOG), 2)  # 舊 UA 403 → 簡短 UA 成功
+
+    def test_fetch_retries_non_pdf_response_with_next_ua(self):
+        _Handler.UA_LOG.clear()
+        data = render.fetch_pdf(f"{self.base}/html-then-pdf")
+        self.assertTrue(data.startswith(b"%PDF"))
+        self.assertEqual(len(_Handler.UA_LOG), 2)  # 第一個 UA 返 HTML → 換下一個
+
+    def test_fetch_all_ua_blocked_is_transient_after_full_chain(self):
+        _Handler.UA_LOG.clear()
+        with self.assertRaises(render.FetchError) as ctx:
+            render.fetch_pdf(f"{self.base}/ua-all-403.pdf", timeout=5)
+        self.assertFalse(ctx.exception.permanent)  # 403 = 聽日重試，唔係 park
+        self.assertIn("403", str(ctx.exception))
+        self.assertEqual(len(_Handler.UA_LOG), len(render.FETCH_HEADER_SETS))  # 3 個 UA 全試過
+
+    def test_fetch_http_404_stops_chain_immediately(self):
+        _Handler.UA_LOG.clear()
+        with self.assertRaises(render.FetchError) as ctx:
+            render.fetch_pdf(f"{self.base}/missing")
+        self.assertTrue(ctx.exception.permanent)
+        self.assertFalse(ctx.exception.ua_retryable)
+        self.assertEqual(len(_Handler.UA_LOG), 1)  # 死連結唔浪費餘下 UA
 
     # --- rendering ------------------------------------------------------------
     def test_render_first_page_is_story_jpeg(self):
