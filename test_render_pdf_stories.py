@@ -31,6 +31,13 @@ PDF_PROXY_BASE 指到本地 test server 模擬 /api/pdf-proxy）：
 - proxy 413 → off/n 分片拼接成功，唔使 browser；
 - proxy 失敗 + browser 都失敗 → 分類照舊（urllib chain 嘅 403
   transient）—— proxy 永遠唔改分類。
+
+2026-12-19 browser v3（CF Managed Challenge 診斷後）：
+- _page_looks_like_challenge：title/body 有 "Just a moment"／
+  cf-chl／challenge-platform 標記 → True；正常頁／死亡頁 → False；
+  page 讀取炸 → False（唔好因為偵測失敗卡住）。
+- v2 嘅 reload-bug（解緊挑戰時 reload = 重置進度）已由 v3 嘅
+  「挑戰期間絕不 reload」規則取代（integration由 runner run 驗證）。
 """
 import importlib.util
 import json
@@ -302,6 +309,43 @@ class RenderPdfStoriesTests(unittest.TestCase):
                 render.fetch_pdf(f"{self.base}/ua-all-403.pdf", timeout=5)
         self.assertFalse(ctx.exception.permanent)
         self.assertIn("403", str(ctx.exception))
+
+    # --- browser v3 challenge detector（12-19） ---
+    def test_challenge_page_detector(self):
+        class _FakePage:
+            def __init__(self, title, content):
+                self._t, self._c = title, content
+
+            def title(self):
+                return self._t
+
+            def content(self):
+                return self._c
+
+        # CF Managed Challenge：title 或 body 有標記
+        self.assertTrue(
+            render._page_looks_like_challenge(_FakePage("Just a moment...", "<html>"))
+        )
+        self.assertTrue(
+            render._page_looks_like_challenge(
+                _FakePage("香港童軍總會", '<script src="/cdn-cgi/challenge-platform/x"></script>')
+            )
+        )
+        # 正常頁 → False
+        self.assertFalse(
+            render._page_looks_like_challenge(
+                _FakePage("香港童軍總會", "<html><body>通告內容</body></html>")
+            )
+        )
+        # page 讀取炸 → False（偵測失敗唔好卡住）
+        class _Boom:
+            def title(self):
+                raise RuntimeError("gone")
+
+            def content(self):
+                raise RuntimeError("gone")
+
+        self.assertFalse(render._page_looks_like_challenge(_Boom()))
 
     # --- rendering ------------------------------------------------------------
     def test_render_first_page_is_story_jpeg(self):
