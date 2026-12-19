@@ -51,6 +51,22 @@ sec-fetch headers，同 scrape.yml 日日用緊嘅瀏覽器同款）。urllib �
 非 PDF＝permanent 照 park）。workflow 有「Install browser fallback
 (optional)」step（continue-on-error —— 裝唔到都唔阻住 render，只係
 冇呢層，行為等同之前）。
+
+2026-12-18 三次診斷（run 50274882871：install 8 秒＝裝到；render
+4 分 36 秒 ≈ 9 條 × 30 秒 expect_download 全部超時）：v1 等緊
+download event，但 CF 返嘅係 interstitial/403 頁——冇 download。
+同時 scrape.yml 每日 success（12-16/17/18）：scraper 用 core.py 嘅
+Playwright recipe 同 runner 同 IP 照過 CF —— 即係 challenge 有解，
+係 v1 冇跟 recipe。v2 修正：
+① core.py 同款 launch args（--no-sandbox 等）＋ context（1920×1080、
+   zh-HK locale、Accept-Language、收埋 navigator.webdriver）；
+② 持久 download listener（challenge 解完 CF 自動 redirect 落 PDF，
+   喺 settle wait 期間 fire 都接得住）；
+③ 每轉 goto/reload → 隨機等 3-5 秒（等 JS challenge 解）→ 讀
+   download／診斷；最多 4 轉，總预算 = timeout；
+④ 失敗時印 ::warning:: 診斷行（HTTP status／content-type／page
+   title／body 頭120 字）——GitHub annotations 經 API 讀到，下輪
+   唔使再靠人肉掘 log。
 """
 from __future__ import annotations
 
@@ -59,8 +75,10 @@ import hashlib
 import io
 import json
 import os
+import random
 import re
 import sys
+import time
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs, quote
 from urllib.request import Request, urlopen
@@ -177,31 +195,101 @@ def _fetch_once(direct: str, original_url: str, headers: dict, timeout: int) -> 
 
 
 def _fetch_via_browser(url: str, timeout: int = 60) -> bytes:
-    """第 4 層：真 Chromium fetch（見 docstring 12-16 二次診斷）。
+    """第 4 層：真 Chromium fetch v2（見 docstring 12-18 三次診斷）。
 
-    headless Chromium 冇 PDF viewer，導航到 PDF URL 會觸發 download
-    event；download 會令 page.goto 以 net::ERR_ABORTED 收場——預期之內，
-    結果由 expect_download 攞。
+    v1 等 expect_download 30 秒全部超時（CF 返 interstitial 冇 download）。
+    v2 跟 core.py 實證 recipe：同款 launch args／context／locale／headers，
+    持久 download listener + 每轉 settle 等 JS challenge 解 + reload 重試，
+    失敗印 ::warning:: 診斷（annotations 經 API 讀到）。
     """
     from playwright.sync_api import sync_playwright
 
-    ms = min(timeout, 30) * 1000
+    deadline = time.monotonic() + max(10, timeout)
+    diag: list[str] = []
     with sync_playwright() as p:
-        browser = p.chromium.launch()
+        browser = p.chromium.launch(
+            headless=True,
+            args=[
+                "--no-sandbox",
+                "--disable-setuid-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-gpu",
+            ],
+        )
         try:
-            page = browser.new_context(accept_downloads=True).new_page()
-            with page.expect_download(timeout=ms) as download_info:
+            context = browser.new_context(
+                ignore_https_errors=True,
+                viewport={"width": 1920, "height": 1080},
+                locale="zh-HK",
+                extra_http_headers={
+                    "Accept-Language": "zh-HK,zh-TW;q=0.9,zh;q=0.8,en;q=0.7",
+                },
+            )
+            # 收埋自動化特徵（CF bot score 其中一個訊號）。
+            context.add_init_script(
+                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+            )
+            page = context.new_page()
+            page.set_default_timeout(30000)
+            downloads: list = []
+            page.on("download", downloads.append)
+
+            for attempt in range(1, 5):  # 最多 4 轉
+                remaining_ms = int(max(3.0, deadline - time.monotonic()) * 1000)
+                resp = None
                 try:
-                    page.goto(url, wait_until="commit", timeout=ms)
+                    if attempt == 1:
+                        resp = page.goto(url, wait_until="commit", timeout=remaining_ms)
+                    else:
+                        # clearance cookie 可能已經到手：reload 直取 PDF。
+                        resp = page.reload(wait_until="commit", timeout=remaining_ms)
                 except Exception as exc:
                     message = str(exc)
-                    if "ERR_ABORTED" not in message and "Download" not in message:
-                        # 真導航錯誤（DNS/連線）→ 即刻失效，唔好等足 timeout。
-                        raise
-            data = Path(download_info.value.path()).read_bytes()
+                    # download 會 abort 導航（ERR_ABORTED / Download）＝預期；
+                    # 其他錯誤照記落診斷，由下面讀 download／再試去兜。
+                    diag.append(f"a{attempt} goto:{type(exc).__name__}:{message[:120]}")
+
+                # settle 等 3-5 秒：CF challenge JS 解完會自動 redirect 落
+                # PDF URL，download listener 喺呢段期間接得住。
+                page.wait_for_timeout(random.uniform(3000, 5000))
+
+                while downloads:
+                    d = downloads.pop(0)
+                    try:
+                        data = Path(d.path()).read_bytes()
+                    except Exception as exc:
+                        diag.append(f"a{attempt} download-read:{type(exc).__name__}:{exc}")
+                        continue
+                    if data.startswith(b"%PDF"):
+                        if len(data) > MAX_PDF_BYTES:
+                            raise FetchError(
+                                f"PDF exceeds {MAX_PDF_BYTES // 1048576}MB cap: {url}",
+                                permanent=True,
+                            )
+                        return data
+                    diag.append(f"a{attempt} download non-PDF {len(data)}B")
+
+                # 診斷：CF 返咗咩俾我哋？
+                try:
+                    status = resp.status if resp else "?"
+                    ctype = (resp.headers or {}).get("content-type", "?") if resp else "?"
+                    body = page.content()[:120].replace("\n", " ")
+                    diag.append(
+                        f"a{attempt} http={status} ct={ctype} "
+                        f"url={page.url[:90]} title={page.title()[:60]} body={body!r}"
+                    )
+                except Exception as exc:
+                    diag.append(f"a{attempt} diag:{type(exc).__name__}:{exc}")
+
+                if time.monotonic() >= deadline - 4:
+                    break
+
+            summary = " | ".join(diag)[-600:]
+            # ::warning:: 行會成為 run annotation，gh API 讀到——下輪唔使掘 log。
+            print(f"::warning::browser fetch no PDF: {summary}", flush=True)
+            raise RuntimeError(f"browser fetch no PDF ({len(diag)} diag steps)")
         finally:
             browser.close()
-    return data
 
 
 def fetch_pdf(url: str, timeout: int = 60) -> bytes:
