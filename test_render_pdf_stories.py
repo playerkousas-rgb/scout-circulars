@@ -23,6 +23,14 @@ browser）：
 - browser 都失敗／返非 PDF → 用返 urllib 最後一個錯誤分類
   （403＝transient 聽日再試、非 PDF＝permanent 照 park）；
 - 死連結（404/410/超大檔）→ 即停，browser 一次都唔試。
+
+2026-12-19 第 4 層 pdf-proxy 過橋回歸（CF 封 runner 所有客戶端；
+PDF_PROXY_BASE 指到本地 test server 模擬 /api/pdf-proxy）：
+- urllib 3 UA 全滅 → 經 proxy 攞到 PDF（browser 唔使開）；
+- proxy 502 → 落下一層 browser；
+- proxy 413 → off/n 分片拼接成功，唔使 browser；
+- proxy 失敗 + browser 都失敗 → 分類照舊（urllib chain 嘅 403
+  transient）—— proxy 永遠唔改分類。
 """
 import importlib.util
 import json
@@ -33,6 +41,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
+from urllib.parse import parse_qs, urlsplit
 
 spec = importlib.util.spec_from_file_location(
     "render_pdf_stories", Path(__file__).parent / "tools/render_pdf_stories.py"
@@ -75,7 +84,9 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):  # noqa: N802
         ua = self.headers.get("User-Agent", "")
-        _Handler.UA_LOG.append(ua)
+        # UA_LOG 只數 urllib UA chain嘅直接 fetch —— proxy 層請求唔入。
+        if not self.path.startswith("/api/pdf-proxy"):
+            _Handler.UA_LOG.append(ua)
         if self.path == "/ok.pdf":
             self._send_pdf()
         elif self.path == "/interstitial":
@@ -92,12 +103,36 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send_html(b"<html><body>js challenge</body></html>")
             else:
                 self._send_pdf()
-        elif self.path == "/ua-all-403.pdf":
-            # 模擬 scout.org.hk run #16：全部 UA 都 403 → transient。
+        elif self.path in ("/ua-all-403.pdf", "/proxy-ok.pdf", "/big-slice.pdf"):
+            # 模擬 scout.org.hk：全部 UA 都 403 → transient。
+            #（proxy-ok/big-slice 直接 fetch 都 403 → 逼出 proxy 層）
             self.send_error(403, "Forbidden")
         elif self.path == "/html-always":
             # 任何 UA 都返 HTML（ekr 模式）→ urllib 鏈全滅先靠 browser。
             self._send_html(b"<html><body>js challenge</body></html>")
+        elif self.path.startswith("/api/pdf-proxy"):
+            # 模擬圖書館 pdf-proxy（setUpClass 將 PDF_PROXY_BASE 指到呢度）。
+            qs = parse_qs(urlsplit(self.path).query)
+            u = (qs.get("u") or [""])[0]
+            if ("proxy-ok" in u or "big-slice" in u) and "off" in qs:
+                # 分片模式：直接返全份（len < n 即 EOF）
+                self._send_pdf()
+            elif "proxy-ok" in u or "big-slice" in u:
+                # 全檔模式：模擬 4MB 單響上限 → 413，逼出分片拼接
+                body = b'{"ok":false,"error":"pdf_too_large","bytes":99999999}'
+                self.send_response(413)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                # 其他 URL（ua-all-403 等）→ upstream 失敗 → 落下一層 browser
+                body = b'{"ok":false,"error":"upstream_unreachable"}'
+                self.send_response(502)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
         elif self.path == "/missing":
             self.send_error(404, "Not Found")
         else:
@@ -114,11 +149,18 @@ class RenderPdfStoriesTests(unittest.TestCase):
         cls.base = f"http://127.0.0.1:{cls.server.server_address[1]}"
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
+        # 第 4 層 pdf-proxy：指到本地 test server，唔好打生產域名。
+        cls._old_proxy_base = os.environ.get("PDF_PROXY_BASE")
+        os.environ["PDF_PROXY_BASE"] = cls.base
 
     @classmethod
     def tearDownClass(cls):
         cls.server.shutdown()
         cls.server.server_close()
+        if cls._old_proxy_base is None:
+            os.environ.pop("PDF_PROXY_BASE", None)
+        else:
+            os.environ["PDF_PROXY_BASE"] = cls._old_proxy_base
 
     # --- fetch classification -------------------------------------------------
     def test_fetch_pdf_success(self):
@@ -227,6 +269,39 @@ class RenderPdfStoriesTests(unittest.TestCase):
         with mock.patch.object(render, "_fetch_via_browser", return_value=_sample_pdf()):
             data = render.fetch_pdf("http://127.0.0.1:9/nope.pdf", timeout=2)
         self.assertTrue(data.startswith(b"%PDF"))
+
+    # --- 第 4 層 pdf-proxy 過橋（12-19：CF 封 runner 所有客戶端） ---
+    def test_proxy_layer_rescues_after_urllib_403(self):
+        _Handler.UA_LOG.clear()
+        with mock.patch.object(render, "_fetch_via_browser") as browser:
+            data = render.fetch_pdf(f"{self.base}/proxy-ok.pdf", timeout=5)
+        self.assertTrue(data.startswith(b"%PDF"))
+        self.assertEqual(len(_Handler.UA_LOG), 3)  # urllib 3 UA 先試過
+        browser.assert_not_called()  # proxy 成功 → 唔使開瀏覽器
+
+    def test_proxy_failure_falls_through_to_browser(self):
+        with mock.patch.object(
+            render, "_fetch_via_browser", return_value=_sample_pdf()
+        ) as browser:
+            data = render.fetch_pdf(f"{self.base}/ua-all-403.pdf", timeout=5)
+        self.assertTrue(data.startswith(b"%PDF"))
+        browser.assert_called_once()
+
+    def test_proxy_413_uses_slice_fallback(self):
+        with mock.patch.object(render, "_fetch_via_browser") as browser:
+            data = render.fetch_pdf(f"{self.base}/big-slice.pdf", timeout=5)
+        self.assertTrue(data.startswith(b"%PDF"))
+        browser.assert_not_called()
+
+    def test_proxy_failure_keeps_chain_classification(self):
+        # proxy 502 + browser 都失敗 → 分類照舊 = urllib chain 嘅 403 transient。
+        with mock.patch.object(
+            render, "_fetch_via_browser", side_effect=RuntimeError("launch failed")
+        ):
+            with self.assertRaises(render.FetchError) as ctx:
+                render.fetch_pdf(f"{self.base}/ua-all-403.pdf", timeout=5)
+        self.assertFalse(ctx.exception.permanent)
+        self.assertIn("403", str(ctx.exception))
 
     # --- rendering ------------------------------------------------------------
     def test_render_first_page_is_story_jpeg(self):

@@ -67,6 +67,23 @@ Playwright recipe 同 runner 同 IP 照過 CF —— 即係 challenge 有解，
 ④ 失敗時印 ::warning:: 診斷行（HTTP status／content-type／page
    title／body 頭120 字）——GitHub annotations 經 API 讀到，下輪
    唔使再靠人肉掘 log。
+
+2026-12-19 第 4 層：pdf-proxy 過橋（用戶點出正路「圖書館拿得到就
+應該生到 PDF」）。新證據：tmw.scout-ntr.org.hk 都係 Cloudflare
+（DNS 實證），連埋 scout.org.hk 一批 —— scrape 列舉頁照攞到、render
+攞 /uploads/*.pdf 全部 403（3 UA + 真 Chromium v2 都死）。同一
+批站、兩種資源兩種命運。修法：urllib 鏈之後、真 Chromium **之前**，
+經圖書館自己條 `api/pdf_proxy.py` 攞 bytes —— Vercel egress 出口
+（唔係被封嘅 GitHub runner IP）、名單制只 proxy cache.json 列出
+嘅通告（queue 入面嘅全部入圍）、4MB 單響 + off/n 分片、%PDF 檢查。
+- proxy 成功 → 直接用，唔使開瀏覽器（快 ~2 秒）；
+- proxy 失敗 → ::warning:: annotation 記 status/body，落下一層
+  真 Chromium；最終分類永遠係 urllib chain 嗰個（403=transient
+  聽日再試、非 PDF=permanent 照 park）—— 零分類風險；
+- 413 → 分片拼接（總量受 MAX_PDF_BYTES=20MB 管，超限 permanent）；
+- PDF_PROXY_BASE env 指生產域名，默認
+  https://scout-circulars-smcm.vercel.app（活躍圖書館，12-19 實測
+  health OK；舊 scout-circulars.vercel.app 已停用）。
 """
 from __future__ import annotations
 
@@ -194,8 +211,72 @@ def _fetch_once(direct: str, original_url: str, headers: dict, timeout: int) -> 
     return data
 
 
+# 第 4 層：圖書館自己條 PDF 橋（api/pdf_proxy.py，Vercel egress 出口）。
+PDF_PROXY_DEFAULT_BASE = "https://scout-circulars-smcm.vercel.app"
+
+
+def _proxy_get(target: str, timeout: int) -> tuple[int, bytes, str]:
+    """GET proxy URL → (status, body, diagnostics)。status 0 = 連線層失敗。"""
+    req = Request(target, headers={"Accept": "application/pdf,*/*"})
+    try:
+        with urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read(MAX_PDF_BYTES + 1), ""
+    except HTTPError as exc:
+        body = b""
+        try:
+            body = exc.read(1024)
+        except Exception:
+            pass
+        return exc.code, body, body.decode("utf-8", "replace")[:200]
+    except (URLError, TimeoutError, OSError) as exc:
+        return 0, b"", str(exc)[:200]
+
+
+def _fetch_via_proxy(url: str, timeout: int = 60) -> bytes:
+    """經圖書館 pdf-proxy 攞 PDF bytes（見 docstring 12-19 第 4 層）。
+
+    用 original url（唔係 drive_direct 化嘅 direct）—— proxy 名單
+    就係 cache.json 存嘅原文，Drive 轉換由 proxy 自己做。
+    """
+    base = (os.environ.get("PDF_PROXY_BASE") or PDF_PROXY_DEFAULT_BASE).rstrip("/")
+    target = f"{base}/api/pdf-proxy?u={quote(url, safe='')}"
+    proxy_timeout = max(30, timeout)
+    status, data, snip = _proxy_get(target, proxy_timeout)
+    if status == 200 and data.startswith(b"%PDF"):
+        if len(data) > MAX_PDF_BYTES:
+            raise FetchError(
+                f"PDF exceeds {MAX_PDF_BYTES // 1048576}MB cap: {url}",
+                permanent=True,
+            )
+        return data
+    if status == 413:
+        # 單響 4MB 上限 → off/n 分片拼接；總量受 MAX_PDF_BYTES 管。
+        chunks: list[bytes] = []
+        off = 0
+        while off < MAX_PDF_BYTES:
+            n = min(4 * 1024 * 1024, MAX_PDF_BYTES - off)
+            s_status, s_data, s_snip = _proxy_get(
+                f"{target}&off={off}&n={n}", proxy_timeout
+            )
+            if s_status != 200:
+                raise RuntimeError(
+                    f"pdf-proxy slice status={s_status} off={off} body={s_snip}"
+                )
+            if not s_data:
+                break
+            chunks.append(s_data)
+            off += len(s_data)
+            if len(s_data) < n:
+                break
+        data = b"".join(chunks)
+        if data.startswith(b"%PDF") and len(data) <= MAX_PDF_BYTES:
+            return data
+        raise RuntimeError(f"pdf-proxy slices non-PDF/oversize ({len(data)}B)")
+    raise RuntimeError(f"pdf-proxy status={status} body={snip}")
+
+
 def _fetch_via_browser(url: str, timeout: int = 60) -> bytes:
-    """第 4 層：真 Chromium fetch v2（見 docstring 12-18 三次診斷）。
+    """第 5 層：真 Chromium fetch v2（見 docstring 12-18 三次診斷）。
 
     v1 等 expect_download 30 秒全部超時（CF 返 interstitial 冇 download）。
     v2 跟 core.py 實證 recipe：同款 launch args／context／locale／headers，
@@ -316,7 +397,19 @@ def fetch_pdf(url: str, timeout: int = 60) -> bytes:
                     f"({exc}) — retrying with UA#{attempt + 1} ({next_ua}…)",
                     file=sys.stderr,
                 )
-    # 第 4 層：真 Chromium。urllib 全部 retryable 失敗（403 全滅／非 PDF
+    # 第 4 層：圖書館 pdf-proxy 過橋（12-19：CF 封晒 runner 所有客戶端；
+    # 呢條係圖書館日日用緊嘅成功通道 —— Vercel egress 出口 + 名單制）。
+    try:
+        data = _fetch_via_proxy(url, timeout)
+        print(f"✅ pdf-proxy fetched {len(data)} bytes: {url}", file=sys.stderr)
+        return data
+    except FetchError:
+        raise  # 超大檔 permanent，即停
+    except Exception as exc:
+        # status/body 落 ::warning:: —— 成為 annotation，gh API 讀到。
+        print(f"::warning::pdf-proxy failed: {exc}", flush=True)
+
+    # 第 5 層：真 Chromium。urllib 全部 retryable 失敗（403 全滅／非 PDF
     # 全滅／連線層錯誤）先試；失敗就用返 urllib 最後一個錯誤做分類。
     try:
         data = _fetch_via_browser(direct, timeout)
