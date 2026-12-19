@@ -84,6 +84,19 @@ Playwright recipe 同 runner 同 IP 照過 CF —— 即係 challenge 有解，
 - PDF_PROXY_BASE env 指生產域名，默認
   https://scout-circulars-smcm.vercel.app（活躍圖書館，12-19 實測
   health OK；舊 scout-circulars.vercel.app 已停用）。
+
+2026-12-19 browser v3（決定性診斷之後）：Supabase edge function
+fetch-pdf 嘅 debug 實證 —— CF 對**所有雲端出口**一律彈 403 +
+"Just a moment..." Managed Challenge（GitHub Azure=403、Vercel
+AWS=415、Supabase Fly.io=403 全中招；乾淨 IP 則無 Referer/cookie
+直接200 → Referer/session 理論排除，檔案從來冇事）。
+v2 死因：每4秒 reload —— 挑戰解緊時 reload = 重置進度，永遠解唔完
+（9 條 ×4 轉全滅）。v3 規則：
+① goto 一次，挑戰存在期間**絕不 reload**（core.py 耐心 recipe）；
+② 挑戰解完 CF 自動重放請求 → download event → 攞 PDF；
+③ 「確定冇挑戰解緊」先 limited reload（≤2 次、間隔 ≥6 秒）；
+④ 開局 401/403 但唔係挑戰頁 = 硬封 → 12 秒 fail-fast 唔白等；
+⑤ 失敗 annotation 含 challenge 進度＋final title/body。
 """
 from __future__ import annotations
 
@@ -275,17 +288,36 @@ def _fetch_via_proxy(url: str, timeout: int = 60) -> bytes:
     raise RuntimeError(f"pdf-proxy status={status} body={snip}")
 
 
-def _fetch_via_browser(url: str, timeout: int = 60) -> bytes:
-    """第 5 層：真 Chromium fetch v2（見 docstring 12-18 三次診斷）。
+def _page_looks_like_challenge(page) -> bool:
+    """CF Managed Challenge 頁特徵偵測（title/body 標記）。"""
+    try:
+        title = page.title() or ""
+        if "Just a moment" in title or "Checking" in title:
+            return True
+        head = page.content()[:1200]
+        return (
+            "Just a moment" in head
+            or "cf-chl" in head
+            or "challenge-platform" in head
+        )
+    except Exception:
+        return False
 
-    v1 等 expect_download 30 秒全部超時（CF 返 interstitial 冇 download）。
-    v2 跟 core.py 實證 recipe：同款 launch args／context／locale／headers，
-    持久 download listener + 每轉 settle 等 JS challenge 解 + reload 重試，
-    失敗印 ::warning:: 診斷（annotations 經 API 讀到）。
+
+def _fetch_via_browser(url: str, timeout: int = 60) -> bytes:
+    """第 5 層：真 Chromium fetch v3（見 docstring 12-19 v3 段）。
+
+    v2 死因：每4秒 reload —— CF「Just a moment...」JS 挑戰解緊時
+    reload = 重置進度，永遠解唔完（9 條 ×4 轉全滅）。
+    v3：goto 一次、挑戰期間絕不 reload、耐心等解；解完 CF 重放 →
+    download → PDF；「確定冇挑戰解緊」先 limited reload；開局
+    401/403 非挑戰頁 = 硬封12 秒 fail-fast；失敗 annotation 含
+    challenge 進度＋final title/body。
     """
     from playwright.sync_api import sync_playwright
 
-    deadline = time.monotonic() + max(10, timeout)
+    start = time.monotonic()
+    deadline = start + max(15, timeout)
     diag: list[str] = []
     with sync_playwright() as p:
         browser = p.chromium.launch(
@@ -315,31 +347,13 @@ def _fetch_via_browser(url: str, timeout: int = 60) -> bytes:
             downloads: list = []
             page.on("download", downloads.append)
 
-            for attempt in range(1, 5):  # 最多 4 轉
-                remaining_ms = int(max(3.0, deadline - time.monotonic()) * 1000)
-                resp = None
-                try:
-                    if attempt == 1:
-                        resp = page.goto(url, wait_until="commit", timeout=remaining_ms)
-                    else:
-                        # clearance cookie 可能已經到手：reload 直取 PDF。
-                        resp = page.reload(wait_until="commit", timeout=remaining_ms)
-                except Exception as exc:
-                    message = str(exc)
-                    # download 會 abort 導航（ERR_ABORTED / Download）＝預期；
-                    # 其他錯誤照記落診斷，由下面讀 download／再試去兜。
-                    diag.append(f"a{attempt} goto:{type(exc).__name__}:{message[:120]}")
-
-                # settle 等 3-5 秒：CF challenge JS 解完會自動 redirect 落
-                # PDF URL，download listener 喺呢段期間接得住。
-                page.wait_for_timeout(random.uniform(3000, 5000))
-
+            def read_download():
                 while downloads:
                     d = downloads.pop(0)
                     try:
                         data = Path(d.path()).read_bytes()
                     except Exception as exc:
-                        diag.append(f"a{attempt} download-read:{type(exc).__name__}:{exc}")
+                        diag.append(f"download-read:{type(exc).__name__}")
                         continue
                     if data.startswith(b"%PDF"):
                         if len(data) > MAX_PDF_BYTES:
@@ -348,23 +362,78 @@ def _fetch_via_browser(url: str, timeout: int = 60) -> bytes:
                                 permanent=True,
                             )
                         return data
-                    diag.append(f"a{attempt} download non-PDF {len(data)}B")
+                    diag.append(f"download non-PDF {len(data)}B")
+                return None
 
-                # 診斷：CF 返咗咩俾我哋？
-                try:
-                    status = resp.status if resp else "?"
-                    ctype = (resp.headers or {}).get("content-type", "?") if resp else "?"
-                    body = page.content()[:120].replace("\n", " ")
+            # goto 一次：download 開始會 abort 導航（ERR_ABORTED）＝預期。
+            first_status = None
+            try:
+                resp = page.goto(
+                    url,
+                    wait_until="commit",
+                    timeout=int(max(5.0, deadline - time.monotonic()) * 1000),
+                )
+                if resp is not None:
+                    first_status = resp.status
                     diag.append(
-                        f"a{attempt} http={status} ct={ctype} "
-                        f"url={page.url[:90]} title={page.title()[:60]} body={body!r}"
+                        f"a1 http={resp.status} "
+                        f"ct={(resp.headers or {}).get('content-type', '?')}"
                     )
-                except Exception as exc:
-                    diag.append(f"a{attempt} diag:{type(exc).__name__}:{exc}")
+            except Exception as exc:
+                message = str(exc)
+                if "ERR_ABORTED" not in message and "Download" not in message:
+                    diag.append(f"a1 goto:{type(exc).__name__}:{message[:120]}")
 
-                if time.monotonic() >= deadline - 4:
-                    break
+            challenge_seen = False
+            last_challenge_log = 0.0
+            reloads = 0
+            last_reload = time.monotonic()
+            while time.monotonic() < deadline:
+                data = read_download()
+                if data is not None:
+                    return data
+                now = time.monotonic()
+                if _page_looks_like_challenge(page):
+                    challenge_seen = True
+                    if now - last_challenge_log >= 6:
+                        last_challenge_log = now
+                        diag.append(f"challenge solving t+{int(now - start)}s")
+                else:
+                    # 硬封（401/403 但唔係挑戰頁）→ 12 秒 fail-fast，唔白等。
+                    if (
+                        not challenge_seen
+                        and first_status in (401, 403, 406, 429)
+                        and now - start > 12
+                    ):
+                        diag.append(f"hard block http={first_status} — fail fast")
+                        break
+                    # 確定冇挑戰解緊 → 冇 download 過6秒先 limited reload（≤2）。
+                    if now - last_reload > 6 and reloads < 2:
+                        reloads += 1
+                        last_reload = now
+                        diag.append(
+                            f"reload#{reloads} t+{int(now - start)}s "
+                            f"(challenge_seen={challenge_seen})"
+                        )
+                        try:
+                            page.reload(
+                                wait_until="commit",
+                                timeout=int(max(5.0, deadline - time.monotonic()) * 1000),
+                            )
+                        except Exception as exc:
+                            diag.append(f"reload:{type(exc).__name__}:{str(exc)[:80]}")
+                        continue
+                page.wait_for_timeout(random.uniform(1200, 2200))
 
+            data = read_download()
+            if data is not None:
+                return data
+            try:
+                diag.append(
+                    f"final title={page.title()[:60]!r} body={page.content()[:150]!r}"
+                )
+            except Exception:
+                pass
             summary = " | ".join(diag)[-600:]
             # ::warning:: 行會成為 run annotation，gh API 讀到——下輪唔使掘 log。
             print(f"::warning::browser fetch no PDF: {summary}", flush=True)
