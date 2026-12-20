@@ -97,6 +97,19 @@ v2 死因：每4秒 reload —— 挑戰解緊時 reload = 重置進度，永遠
 ③ 「確定冇挑戰解緊」先 limited reload（≤2 次、間隔 ≥6 秒）；
 ④ 開局 401/403 但唔係挑戰頁 = 硬封 → 12 秒 fail-fast 唔白等；
 ⑤ 失敗 annotation 含 challenge 進度＋final title/body。
+v3 run 判決：final title='請稍候...'（CF 挑戰繁中本地化版）→ headless
+60 秒都解唔到 → Track1 死，轉 Track2。
+
+2026-12-19 Track2（治本）：本機預抓 + storage cache。
+- 背景：三雲端出口全被 CF Managed Challenge 擋死、headless 解唔到
+  → 只有乾淨 IP（用家本機）拎到 PDF。
+- layer-0：fetch_pdf 第一查 Supabase storage public 物件
+  scout-pdf-story-temp/pdf-cache/<sha1(pdf_url)>.pdf —— 命中即用，
+  成條 CF 鏈（urllib→proxy→browser）跳過；SUPABASE_URL 唔喺 env
+  就自動 skip（舊 workflow／本地測試零影響）。
+- 本機端：tools/cache_pdf_local.py + run-local-cache-pdfs.bat ——
+  下載 state pending → 本機 fetch → 校 %PDF → 上載同一 path。
+  object path 由 pdf_cache_object_path() 單一來源，兩邊共用。
 """
 from __future__ import annotations
 
@@ -442,7 +455,53 @@ def _fetch_via_browser(url: str, timeout: int = 60) -> bytes:
             browser.close()
 
 
+# --- Track2 layer-0：本機預抓 PDF cache（2026-12-19 CF 決裂後） ---
+# Cloudflare Managed Challenge 封死所有雲端出口（GitHub Azure／
+# Vercel AWS／Supabase Fly.io 全 403，headless 解唔到挑戰）→ 只有
+# 乾淨 IP（用家本機）拎到 PDF。tools/cache_pdf_local.py 用同一個
+# object path 上載；呢度 layer-0 命中就完全跳過 CF 鏈。
+PDF_CACHE_BUCKET = "scout-pdf-story-temp"
+PDF_CACHE_PREFIX = "pdf-cache"
+
+
+def pdf_cache_object_path(url: str) -> str:
+    """cache object 路徑 —— 本機上載同 CI layer-0 嘅單一來源。"""
+    digest = hashlib.sha1(url.encode("utf-8")).hexdigest()
+    return f"{PDF_CACHE_PREFIX}/{digest}.pdf"
+
+
+def _fetch_from_cache(url: str, timeout: int = 20) -> bytes | None:
+    """layer-0：Supabase storage public 物件命中 → 直接用；miss → None。"""
+    base = os.environ.get("SUPABASE_URL", "").rstrip("/")
+    if not base:
+        return None  # 冇 env（舊 workflow／本地測試）→ 自動 skip。
+    cache_url = (
+        f"{base}/storage/v1/object/public/{PDF_CACHE_BUCKET}/"
+        f"{pdf_cache_object_path(url)}"
+    )
+    try:
+        req = Request(
+            cache_url,
+            headers={"User-Agent": FETCH_HEADER_SETS[0]["User-Agent"]},
+            method="GET",
+        )
+        with urlopen(req, timeout=timeout) as resp:
+            data = resp.read(MAX_PDF_BYTES + 1)
+    except Exception:
+        return None  # 404（未上載）／連線錯 → 走返原鏈。
+    if not data.startswith(b"%PDF"):
+        return None  # 垃圾物件唔好當 PDF 用。
+    if len(data) > MAX_PDF_BYTES:
+        raise FetchError(f"cached PDF exceeds cap: {url}", permanent=True)
+    print(f"✅ cache hit ({len(data)}B) — skip CF chain: {url}", flush=True)
+    return data
+
+
 def fetch_pdf(url: str, timeout: int = 60) -> bytes:
+    # Track2 layer-0：本機預抓 cache 命中 → 一嘢跳過 CF 全鏈。
+    cached = _fetch_from_cache(url)
+    if cached is not None:
+        return cached
     direct = drive_direct_url(url)
     _p = urlsplit(direct)
     _quoted_path = quote(_p.path, safe="/%:@&=+$,~")

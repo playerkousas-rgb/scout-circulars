@@ -38,7 +38,15 @@ PDF_PROXY_BASE 指到本地 test server 模擬 /api/pdf-proxy）：
   page 讀取炸 → False（唔好因為偵測失敗卡住）。
 - v2 嘅 reload-bug（解緊挑戰時 reload = 重置進度）已由 v3 嘅
   「挑戰期間絕不 reload」規則取代（integration由 runner run 驗證）。
+
+2026-12-19 Track2 layer-0（本機預抓 PDF cache）：
+- pdf_cache_object_path = sha1(pdf_url) 單一來源（本機上載／CI 讀取
+  共用同一 path）；
+- 命中（%PDF）→ fetch_pdf 即刻返回，CF 全鏈一次都唔打；
+- miss（404）／非 PDF 垃圾物件 → 落返原鏈，行為零改變；
+- SUPABASE_URL 唔喺 env → 自動 skip（舊 workflow／本地零影響）。
 """
+import hashlib
 import importlib.util
 import json
 import os
@@ -73,6 +81,7 @@ def _sample_pdf() -> bytes:
 
 class _Handler(BaseHTTPRequestHandler):
     UA_LOG: list = []  # 每個成功到達 do_GET 嘅請求 UA（測試會 clear）
+    CACHE_MODE = "404"  # Track2 layer-0 cache 路由：pdf / html / 404
 
     def _send_pdf(self):
         body = _sample_pdf()
@@ -92,9 +101,19 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
         ua = self.headers.get("User-Agent", "")
         # UA_LOG 只數 urllib UA chain嘅直接 fetch —— proxy 層請求唔入。
-        if not self.path.startswith("/api/pdf-proxy"):
+        if not self.path.startswith("/api/pdf-proxy") and not self.path.startswith(
+            "/storage/"
+        ):
             _Handler.UA_LOG.append(ua)
-        if self.path == "/ok.pdf":
+        if self.path.startswith("/storage/v1/object/public/"):
+            # Track2 layer-0 cache 物件：CACHE_MODE 模擬命中/垃圾/缺失。
+            if _Handler.CACHE_MODE == "pdf":
+                self._send_pdf()
+            elif _Handler.CACHE_MODE == "html":
+                self._send_html(b"<html><body>not a pdf</body></html>")
+            else:
+                self.send_error(404, "Not Found")
+        elif self.path == "/ok.pdf":
             self._send_pdf()
         elif self.path == "/interstitial":
             self._send_html(b"<html><body>Download will start shortly...</body></html>")
@@ -346,6 +365,51 @@ class RenderPdfStoriesTests(unittest.TestCase):
                 raise RuntimeError("gone")
 
         self.assertFalse(render._page_looks_like_challenge(_Boom()))
+
+    # --- Track2 layer-0：Supabase storage PDF cache（12-19） ---
+    def test_cache_object_path_is_sha1_keyed(self):
+        url = "https://www.scout.org.hk/uploads/tc/x.pdf"
+        expected = "pdf-cache/" + hashlib.sha1(url.encode("utf-8")).hexdigest() + ".pdf"
+        self.assertEqual(render.pdf_cache_object_path(url), expected)
+        # 同一 URL 恆定、唔同 URL 唔同 key
+        self.assertEqual(render.pdf_cache_object_path(url), render.pdf_cache_object_path(url))
+        self.assertNotEqual(
+            render.pdf_cache_object_path(url),
+            render.pdf_cache_object_path(url + "?v=2"),
+        )
+
+    def test_cache_hit_short_circuits_cf_chain(self):
+        _Handler.CACHE_MODE = "pdf"
+        try:
+            with mock.patch.dict(os.environ, {"SUPABASE_URL": self.base}, clear=False):
+                with mock.patch.object(
+                    render,
+                    "_fetch_once",
+                    side_effect=AssertionError("cache hit must skip CF chain"),
+                ):
+                    data = render.fetch_pdf(f"{self.base}/source-never-called.pdf")
+            self.assertTrue(data.startswith(b"%PDF"))
+        finally:
+            _Handler.CACHE_MODE = "404"
+
+    def test_cache_miss_falls_through_to_chain(self):
+        _Handler.CACHE_MODE = "404"
+        with mock.patch.dict(os.environ, {"SUPABASE_URL": self.base}, clear=False):
+            data = render.fetch_pdf(f"{self.base}/ok.pdf")  # cache 404 → 原鏈攞到
+        self.assertTrue(data.startswith(b"%PDF"))
+
+    def test_cache_non_pdf_object_is_ignored(self):
+        _Handler.CACHE_MODE = "html"
+        try:
+            with mock.patch.dict(os.environ, {"SUPABASE_URL": self.base}, clear=False):
+                data = render.fetch_pdf(f"{self.base}/ok.pdf")  # 垃圾物件 → 落原鏈
+            self.assertTrue(data.startswith(b"%PDF"))
+        finally:
+            _Handler.CACHE_MODE = "404"
+
+    def test_cache_disabled_without_supabase_env(self):
+        with mock.patch.dict(os.environ, {"SUPABASE_URL": ""}, clear=False):
+            self.assertIsNone(render._fetch_from_cache("https://x.example/y.pdf"))
 
     # --- rendering ------------------------------------------------------------
     def test_render_first_page_is_story_jpeg(self):

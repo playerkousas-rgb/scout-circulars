@@ -132,6 +132,9 @@ jobs:
           # 第 4 層 fetch：圖書館 pdf-proxy（Vercel egress 出口，繞 CF
           # 封 runner IP）。見 render_pdf_stories docstring 12-19。
           PDF_PROXY_BASE: https://scout-circulars-smcm.vercel.app
+          # Track2 layer-0：用家本機預抓嘅 PDF cache（public storage 物件，
+          # 命中即跳過 CF 全鏈）。見 render_pdf_stories docstring 12-19。
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
         run: |
           python3 tools/render_pdf_stories.py \
             --queue "$RUNNER_TEMP/pdf-story-queue.json" \
