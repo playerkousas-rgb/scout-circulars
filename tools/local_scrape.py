@@ -51,6 +51,18 @@ def main():
         backup()  # Also preserve partial results for recovery; never auto-publish a failed run.
     data_snapshot.publish()
 
+    # Track2 auto-replenish (2026-12-19): push pending/queued PDFs into the
+    # Supabase cache from this machine's clean IP, so the 12:00 HKT schedule
+    # can publish what Cloudflare blocks from cloud egress. Runs last, and a
+    # failure never changes the scrape exit code - local scrape stays the
+    # pure backup it was designed to be (see tools/cache_pdf_local.py).
+    proc = subprocess.run([sys.executable, 'tools/cache_pdf_local.py'], check=False)
+    if proc.returncode:
+        print(
+            f'cache fill exit={proc.returncode}; scrape result unaffected.',
+            file=sys.stderr,
+        )
+
 
 if __name__ == '__main__':
     try:
