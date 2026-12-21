@@ -16,7 +16,9 @@ import importlib.util
 import json
 import os
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -129,6 +131,84 @@ class BuildQueueItemsTests(unittest.TestCase):
                 state_path, Path(tmp) / "nope.json"
             )
         self.assertEqual(items, [])
+
+
+class _CacheHandler(BaseHTTPRequestHandler):
+    def do_GET(self):  # noqa: N802
+        if self.path == "/ok.pdf":
+            body = b"%PDF-1.4 fake-for-test"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/pdf")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_error(404, "Not Found")
+
+    def log_message(self, *args):  # 靜音 test server
+        pass
+
+
+class FetchLocalLayerTests(unittest.TestCase):
+    """四層霰彈 orchestration（12-21：CF 對非瀏覽器客戶端全403）。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), _CacheHandler)
+        cls.base = f"http://127.0.0.1:{cls.server.server_address[1]}"
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def test_curl_layer_real_subprocess(self):
+        # Linux CI 有 curl、Windows 有 curl.exe — 真 subprocess 打本地 server。
+        data = cache_local._fetch_curl(f"{self.base}/ok.pdf")
+        self.assertIsNotNone(data)
+        self.assertTrue(data.startswith(b"%PDF"))
+
+    def test_curl_layer_404_is_none(self):
+        self.assertIsNone(cache_local._fetch_curl(f"{self.base}/missing"))
+
+    def test_layers_fallback_until_pdf(self):
+        # curl None → requests None → urllib PDF → playwright 唔使開
+        with mock.patch.object(cache_local, "_fetch_curl", return_value=None), \
+                mock.patch.object(cache_local, "_fetch_requests", return_value=None), \
+                mock.patch.object(cache_local, "_fetch_urllib", return_value=b"%PDF-1.4 x"), \
+                mock.patch.object(cache_local, "_fetch_browser") as browser:
+            data = cache_local.fetch_local("https://x.example/y.pdf")
+        self.assertTrue(data.startswith(b"%PDF"))
+        browser.assert_not_called()
+
+    def test_non_pdf_layer_output_is_skipped(self):
+        # 挑戰頁 HTML 唔當貨 — 落下一層
+        with mock.patch.object(cache_local, "_fetch_curl", return_value=b"<html>"), \
+                mock.patch.object(cache_local, "_fetch_requests", return_value=b"%PDF-1.4 ok"), \
+                mock.patch.object(cache_local, "_fetch_browser") as browser:
+            data = cache_local.fetch_local("https://x.example/y.pdf")
+        self.assertEqual(data, b"%PDF-1.4 ok")
+        browser.assert_not_called()
+
+    def test_all_layers_fail_returns_none(self):
+        with mock.patch.object(cache_local, "_fetch_curl", return_value=None), \
+                mock.patch.object(cache_local, "_fetch_requests", return_value=None), \
+                mock.patch.object(cache_local, "_fetch_urllib", return_value=None), \
+                mock.patch.object(cache_local, "_fetch_browser", return_value=None):
+            self.assertIsNone(cache_local.fetch_local("https://x.example/y.pdf"))
+
+    def test_layer_exception_does_not_abort(self):
+        # 任一層炸（例如佢內部出錯）→ 記低、繼續下一層，唔好成個 run 死
+        with mock.patch.object(
+            cache_local, "_fetch_curl", side_effect=RuntimeError("boom")
+        ), mock.patch.object(
+            cache_local, "_fetch_requests", return_value=b"%PDF-1.4 ok"
+        ), mock.patch.object(cache_local, "_fetch_browser") as browser:
+            data = cache_local.fetch_local("https://x.example/y.pdf")
+        self.assertEqual(data, b"%PDF-1.4 ok")
+        browser.assert_not_called()
 
 
 class LoadDotenvTests(unittest.TestCase):

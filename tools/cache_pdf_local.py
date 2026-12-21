@@ -8,7 +8,8 @@
 本工具喺用家本機做一步：
   1. 下載 pdf-story-state.json，再用 pdf_story_queue 生成「將會被
      嘗試」全集 pending_all（missed + 今日新 notice + state pending）；
-  2. 逐條本機 fetch PDF（瀏覽器 UA chain）→ 校 %PDF（已在 cache 跳過）；
+  2. 逐條本機 fetch PDF — 四層客戶端霰彈（curl → requests → urllib →
+     Playwright 真 Chromium），邊層過到 CF 用邊層 → 校 %PDF；
   3. 上載去 scout-pdf-story-temp bucket 嘅 pdf-cache/ 前綴
      （sha1(pdf_url).pdf —— 同 tools/render_pdf_stories.py 嘅
      layer-0 同一 path，用 render 模組函數保證一致）。
@@ -56,8 +57,60 @@ def load_dotenv(path: Path) -> None:
             os.environ[key] = value
 
 
-def fetch_local(url: str) -> bytes | None:
-    """本機 fetch（乾淨 IP）：UA chain 逐個試，攞到 %PDF 先算得。"""
+def _fetch_curl(url: str) -> bytes | None:
+    """層1：curl（Windows curl.exe 用 schannel TLS，最似真機；Linux 用 curl）。"""
+    import shutil
+    import subprocess
+
+    bin_name = "curl.exe" if os.name == "nt" else "curl"
+    if not shutil.which(bin_name):
+        return None
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+        out_path = tmp.name
+    try:
+        proc = subprocess.run(
+            [
+                bin_name, "-sS", "-L", "--max-time", "45",
+                "-A", str(render.FETCH_HEADER_SETS[2].get("User-Agent") or ""),
+                "-H", "Accept: application/pdf,*/*",
+                "-o", out_path,
+                "-w", "%{http_code}",
+                url,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        code = (proc.stdout or "").strip()[-3:]
+        if proc.returncode != 0 or not code.startswith("2"):
+            return None
+        data = Path(out_path).read_bytes()
+        return data if data.startswith(b"%PDF") else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    finally:
+        Path(out_path).unlink(missing_ok=True)
+
+
+def _fetch_requests(url: str) -> bytes | None:
+    """層2：requests + Chrome UA（core.py 同款家族；本地 scrape 用緊佢）。"""
+    try:
+        import requests
+    except ImportError:
+        return None
+    headers = dict(render.FETCH_HEADER_SETS[2])
+    try:
+        resp = requests.get(url, headers=headers, timeout=45)
+    except Exception:
+        return None
+    if resp.status_code != 200:
+        return None
+    data = resp.content
+    return data if data.startswith(b"%PDF") else None
+
+
+def _fetch_urllib(url: str) -> bytes | None:
+    """層3：urllib UA chain（原 12-19 實現；對 CF 多數 403 但零成本）。"""
     last = "?"
     for headers in render.FETCH_HEADER_SETS:
         try:
@@ -70,6 +123,52 @@ def fetch_local(url: str) -> bytes | None:
         if data.startswith(b"%PDF") and len(data) <= render.MAX_PDF_BYTES:
             return data
         last = f"non-PDF ({len(data)}B)"
+    print(f"    (urllib: {last})")
+    return None
+
+
+def _fetch_browser(url: str) -> bytes | None:
+    """層4：Playwright 真 Chromium（render v3 配方 — 挑戰耐心等解）。"""
+    try:
+        data = render._fetch_via_browser(url, timeout=60)
+    except ImportError:
+        print(
+            "    (playwright 未裝 — 想開層4："
+            "pip install playwright && playwright install chromium)"
+        )
+        return None
+    return data if data and data.startswith(b"%PDF") else None
+
+
+def fetch_local(url: str) -> bytes | None:
+    """本機 fetch：四層客戶端逐層試，攞到 %PDF 先算得（2026-12-21）。
+
+    背景：CF 對非瀏覽器客戶端一律彈可解挑戰 — urllib 三 UA 全 403
+    （12-21 實證），但真瀏覽器／Windows curl 有機會過。唔再逐個診斷，
+    霰彈式全試，邊層過到就用邊層（成功會印 via <layer>）。
+    """
+    layers = (
+        ("curl", _fetch_curl),
+        ("requests", _fetch_requests),
+        ("urllib", _fetch_urllib),
+        ("playwright", _fetch_browser),
+    )
+    last = "no-layer-ran"
+    for name, fn in layers:
+        try:
+            data = fn(url)
+        except Exception as exc:
+            last = f"{name}:{type(exc).__name__}"
+            print(f"    ({name} unavailable: {type(exc).__name__}: {exc})")
+            continue
+        if data is None:
+            last = f"{name}:no-data"
+            continue
+        if not data.startswith(b"%PDF") or len(data) > render.MAX_PDF_BYTES:
+            last = f"{name}:non-PDF/oversize"
+            continue
+        print(f"    (via {name}, {len(data)}B)")
+        return data
     print(f"  x fetch failed: {last}")
     return None
 
