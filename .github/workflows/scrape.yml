@@ -48,6 +48,16 @@ jobs:
       - name: Load latest complete data snapshot
         run: python tools/data_snapshot.py load
 
+      # ── Step 0.5: 總會「通告提示服務」電郵 → cache.json / enrich.json ──
+      # 2026-12-30 起 scout.org.hk 全站 Cloudflare 封鎖，CI 抽唔到總會列表；
+      # 但電郵有通告名（連結文字）＋直連 PDF 網址，Apps Script 抄落 Google Sheet
+      # （tools/hq_email_alert.gs），呢度讀 CSV 照抄入 JSON（唔發通知、唔上 Story）。
+      # 未設定 secrets.HQ_EMAIL_SHEET_CSV 就自動略過，唔會影響抓取。
+      - name: Ingest HQ email alert notices
+        env:
+          HQ_EMAIL_SHEET_CSV: ${{ secrets.HQ_EMAIL_SHEET_CSV }}
+        run: python tools/ingest_email_notices.py
+
       - name: Install dependencies
         run: |
           # enrich.py 的 OCR fallback 需要 tesseract + poppler

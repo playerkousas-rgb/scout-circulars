@@ -745,6 +745,29 @@ python serve_local.py            # http://localhost:8000/index.html，/api/push-
      如要重算舊版 entry，須明確使用 `--backfill-categories`。
 3. `scrape.yml` 將六份 allowlist JSON 以 parentless latest-only snapshot 原子發布到 `data` branch；30 日 artifact 另作短期備份。通知由獨立 `notify.yml` 排程載入同一快照並處理 Web Push，不屬於 scraper 工作流。
 
+### 總會電郵提示（2026-12-30 防火牆期間的補入路徑）
+
+2026-12-30 起 `scout.org.hk` 全站 Cloudflare 封鎖，CI 抽唔到總會列表（`cache.json` 停在 2026-12-12）。
+總會本身會寄「通告提示服務」電郵（`Circular Services`），電郵有通告名（連結文字）＋直連 PDF 網址，
+而電郵唔經總會網站、唔受 Cloudflare 影響。流程：
+
+```
+Gmail（總會通告電郵）
+   ↓  tools/hq_email_alert.gs（用戶 Google 帳戶，每 5 分鐘）
+Google Sheet（alerts：received_at／section／title／pdf_url）
+   ↓  CSV 匯出連結 → secrets.HQ_EMAIL_SHEET_CSV
+tools/ingest_email_notices.py（CI）→ cache.json ＋ enrich.json
+```
+
+* 抄到：標題、直連網址、電郵收到日、電郵分類標題；分類／標籤由 `extract_subscription_metadata` 按標題抽。
+* 抄唔到：`deadline`／`audience`／`fee`（要等 PDF 內容補抽）；電郵收到日唔係官網發出日。
+* 一律帶 `backfilled_at` ＋ `suppress_notifications: True`（唔發通知、唔上 Story），
+  `core.merge_reviewed_backfills` 重建 cache 時保留返；冪等（`www` 有無都當同一份）。
+* 每小時由 `hq-email-ingest.yml` 補入（冇新通告就唔 commit）；`scrape.yml` 同本機 `local_scrape.py`
+  每日亦各跑一次。未設定 secret 就靜靜略過。
+
+部署步驟、限制同檔案清單見 [`HQ_EMAIL_ALERT.md`](HQ_EMAIL_ALERT.md)。
+
 ### 本機補漏（`run-local-scrape.bat` + `run-local-scrape-logged.bat`）
 
 雲端 Action 係主線；本機（Windows 工作排程器）係後備補底。**2026-09-14 起本機流程縮到最短，兩個閘門全部移除**：
