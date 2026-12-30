@@ -1,6 +1,14 @@
+import json
 import unittest
 
-from tools.apply_notice_corrections import apply_corrections
+from tools.apply_notice_corrections import MISSING_HQ_BACKFILLS, apply_corrections
+
+
+def _title_of(rows, url):
+    for row in rows:
+        if isinstance(row, dict) and (row.get("pdf_url") or row.get("url")) == url:
+            return row.get("title")
+    return None
 
 
 class ApplyNoticeCorrectionsTests(unittest.TestCase):
@@ -126,8 +134,10 @@ class NoticeCorrections2026_11_04Tests(unittest.TestCase):
         self.assertEqual(sorted(grantham["branch_tags"]), ["樂行童軍", "深資童軍", "童軍"])
         self.assertEqual(grantham["subscription_tags"], ["category:announcement"])
         # cache 兩份副本（data + notices）都要還原
-        self.assertEqual(cache["data"]["總會"][0]["title"], listing_title)
-        self.assertEqual(cache["notices"][0]["title"], listing_title)
+        # （2026-12-30：apply_notice_corrections 會注入 8 條總會 backfill 並按日期重排，
+        #   所以唔再假設呢兩份副本嘅 [0] 一定係葛量洪——改用 URL 搵。）
+        self.assertEqual(_title_of(cache["data"]["總會"], self.GRANTHAM), listing_title)
+        self.assertEqual(_title_of(cache["notices"], self.GRANTHAM), listing_title)
 
         winter = enrich[self.WINTER]
         self.assertEqual([c["id"] for c in winter["categories"]], ["activity"])
@@ -244,6 +254,102 @@ class NoticeCorrections2026_11_05Tests(unittest.TestCase):
             {url: (entry["categories"], entry["subscription_tags"], entry["subscription_tag_details"])
              for url, entry in enrich.items()},
         )
+
+
+class NoticeCorrections2026_12_30Tests(unittest.TestCase):
+    """2026-12-30：scout.org.hk 防火牆收緊，CI 由 12-12 起抽唔到總會通告；
+    官網 12 月列表有、cache 冇嘅 8 條記錄由 agent 線核實後離線補返（唔發通知）。"""
+
+    URLS = [
+        "https://scout.org.hk/uploads/tc/circulars/27054/%E7%B8%BD%E7%9B%A3%E4%BF%B1%E6%A8%82%E9%83%A82026%E5%B9%B412%E6%9C%88%E8%99%9F%E6%9C%83%E8%A8%8A.pdf",
+        "https://scout.org.hk/uploads/tc/circulars/27040/%E8%B3%BD%E9%A6%AC%E6%9C%83%E9%9D%92%E5%B9%B4%E9%A0%98%E8%A2%96%E7%8D%8E%E7%AB%A0%E8%A8%88%E5%8A%83%E7%AC%AC%E4%BA%8C%E6%9C%9F%EF%BC%9A%E5%95%9F%E5%8B%95%E7%A6%AE%E6%9A%A8%E5%90%8C%E6%A8%82%E6%97%A5.pdf",
+        "https://scout.org.hk/uploads/tc/circulars/27048/%E3%80%8C%E6%80%A7%E7%BD%AA%E8%A1%8C%E5%AE%9A%E7%BD%AA%E7%B4%80%E9%8C%84%E6%9F%A5%E6%A0%B8%E3%80%8D%E5%B8%B8%E8%A6%8B%E5%95%8F%E9%A1%8C.pdf",
+        "https://scout.org.hk/uploads/tc/circulars/27033/P16-26_Poster.pdf",
+        "https://scout.org.hk/uploads/tc/circulars/27032/P16-26.pdf",
+        "https://scout.org.hk/uploads/tc/circulars/27041/Bulletin_R36i6_L.pdf",
+        "https://scout.org.hk/uploads/tc/circulars/26854/Spec_cir_31-26_form_v.xlsx",
+        "https://scout.org.hk/uploads/tc/circulars/26970/Adm34-form.xlsx",
+    ]
+    OLD = "https://scout.org.hk/uploads/tc/circulars/26963/Cir25_2026.pdf"
+
+    def make_snapshot(self):
+        cache = {
+            "data": {
+                "總會": [{
+                    "title": "舊通告", "pdf_url": self.OLD, "source_site": "總會",
+                    "date": "2026-12-12", "captured_date": "2026-12-12",
+                }],
+            },
+            "notices": [{
+                "title": "舊通告", "pdf_url": self.OLD, "source_site": "總會",
+                "captured_date": "2026-12-12",
+            }],
+            "meta": {"total_notices": 1},
+        }
+        return cache, {}
+
+    def test_injects_all_eight_with_backfill_flags_and_no_notifications(self):
+        self.assertEqual(set(MISSING_HQ_BACKFILLS), set(self.URLS))
+        cache, enrich = self.make_snapshot()
+        summary = apply_corrections(enrich, cache)
+        self.assertEqual(summary["backfilled_missing_hq"], 8)
+        self.assertNotIn("injected_entries", summary)
+        self.assertEqual(len(cache["data"]["總會"]), 9)
+        self.assertEqual(len(cache["notices"]), 9)
+        self.assertEqual(cache["meta"]["total_notices"], 9)
+        # 日期照官網發出日（唔係今日），兩份副本都要帶 backfilled_at ＋ suppress_notifications
+        for url in self.URLS:
+            row = next(r for r in cache["data"]["總會"] if r["pdf_url"] == url)
+            notice = next(r for r in cache["notices"] if r["pdf_url"] == url)
+            self.assertEqual(row["source_site"], "總會")
+            self.assertEqual(row["date"], row["captured_date"])
+            self.assertEqual(row["published_date"], row["date"])
+            self.assertEqual(row["backfilled_at"], "2026-12-30")
+            self.assertIs(row["suppress_notifications"], True)
+            self.assertEqual(notice["captured_date"], row["date"])
+            self.assertIs(notice["suppress_notifications"], True)
+            entry = enrich[url]
+            self.assertEqual(entry["source"], "總會")
+            self.assertEqual(entry["title"], row["title"])
+            self.assertEqual(entry["method"], "site-listing")
+            self.assertEqual(entry["error"], "")
+            self.assertEqual(entry["reviewed_at"], "2026-12-30")
+            self.assertTrue(entry["date_evidence"])
+            self.assertTrue(entry["categories"])
+        # 官網分類明確嘅三張：標題規則估錯都以官網「活動／訓練」為準
+        for url in (self.URLS[3], self.URLS[4], self.URLS[6]):
+            self.assertEqual([c["id"] for c in enrich[url]["categories"]], ["activity"])
+            self.assertIn("activity:other", enrich[url]["subscription_tags"])
+        # 其餘四張跟標題規則（公布）；27040 標題規則本身已判活動
+        for url in (self.URLS[0], self.URLS[2], self.URLS[5], self.URLS[7]):
+            self.assertEqual([c["id"] for c in enrich[url]["categories"]], ["announcement"])
+        self.assertEqual([c["id"] for c in enrich[self.URLS[1]]["categories"]], ["activity"])
+        # notify.find_new_notices：baseline 空都唔會當新通告發（淨係舊通告會出）
+        import notify
+        fresh = [n["pdf_url"] for n in notify.find_new_notices(cache, {})]
+        self.assertEqual(fresh, [self.OLD])
+        self.assertFalse(set(fresh) & set(self.URLS))
+
+    def test_repeatable(self):
+        cache, enrich = self.make_snapshot()
+        apply_corrections(enrich, cache)
+        snapshot = (json.dumps(cache, ensure_ascii=False, sort_keys=True),
+                    json.dumps(enrich, ensure_ascii=False, sort_keys=True))
+        second = apply_corrections(enrich, cache)
+        self.assertNotIn("backfilled_missing_hq", second)
+        self.assertEqual(snapshot, (json.dumps(cache, ensure_ascii=False, sort_keys=True),
+                                    json.dumps(enrich, ensure_ascii=False, sort_keys=True)))
+
+    def test_existing_url_is_not_overwritten(self):
+        cache, enrich = self.make_snapshot()
+        cache["data"]["總會"].append({
+            "title": "CI 真抽到嘅版本", "pdf_url": self.URLS[0], "source_site": "總會",
+            "date": "2026-12-22", "captured_date": "2026-12-22",
+        })
+        summary = apply_corrections(enrich, cache)
+        self.assertEqual(summary["backfilled_missing_hq"], 7)
+        self.assertEqual(_title_of(cache["data"]["總會"], self.URLS[0]), "CI 真抽到嘅版本")
+        self.assertNotIn(self.URLS[0], enrich)
 
 
 if __name__ == "__main__":

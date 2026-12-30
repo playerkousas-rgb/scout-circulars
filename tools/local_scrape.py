@@ -40,6 +40,11 @@ def main():
     run('git', 'pull', '--ff-only', 'origin', 'main')
     data_snapshot.load()  # Fail closed on network errors; never overwrite live from stale data.
     try:
+        # 總會「通告提示服務」電郵 → cache/enrich（2026-12-30）。未設定
+        # HQ_EMAIL_SHEET_CSV 就靜靜略過；攞唔到 CSV 只警告（唔 --strict），
+        # 唔會令本機補抓失敗。core.py 重建 cache 時由 merge_reviewed_backfills
+        # 保留返（backfilled_at ＋ suppress_notifications）。
+        run(sys.executable, 'tools/ingest_email_notices.py')
         run(sys.executable, 'core.py', '--force')
         try:
             run(sys.executable, 'tools/scrape_appstore.py')

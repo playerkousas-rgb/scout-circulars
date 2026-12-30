@@ -1,5 +1,18 @@
 # 香港童軍通告聚合器 v4/v5 骨架
 
+> **2026-12-30 總會 12 月漏 8 張離線補返（scout.org.hk 防火牆收緊）：**
+> scout.org.hk 防火牆收緊後，GitHub Actions（Azure）同本機 `curl` 出唔到網，
+> CI 由 2026-12-12 起再抽唔到總會通告；agent 線（`fetch_page`）反而入到。
+> 逐頁對數 12 月列表（6 頁 120 行）同 cache（113 條）之後，確認少咗 8 條
+> （6 張 PDF ＋ 2 張 xlsx 附件：27054、27040、27048、27033、27032、27041、
+> 26854、26970），逐條開過真檔核實，欄位照官網列表（發出日／截止／對象／分類）。
+> 補法跟壁峰區先例：一律帶 `backfilled_at` ＋ `suppress_notifications=True`
+> （`core.merge_reviewed_backfills` 保留；`notify`／`story_queue`／`pdf_story_queue`／
+> `pdf_post_queue` 全部跳過），日期照官網發出日唔係今日，冪等
+> （`MISSING_HQ_BACKFILLS`）。回歸：`test_notice_corrections.py::NoticeCorrections2026_12_30Tests`。
+> 另外記低：**月分頁唔可以當 census**（11 月列表 113 行 vs 庫 133 條；5 月 16 行 vs
+> 474 條；年列表 29 頁 ≈ 580 行 vs 庫 1,353 條），綠燈只代表「新頁有入」，唔代表齊全。
+
 > **2026-11-28 今日 3 張通告 2 張標題錯修復 + IG POST 整頁版：**
 > (1) 港島南區主通告被同區塊附件「家長同意書 及 報名表」偷標題——
 > `core.infer_listing_title` 曾經用 `container.select(title_selector)` 揀晒成個
@@ -731,6 +744,29 @@ python serve_local.py            # http://localhost:8000/index.html，/api/push-
    - **2026-10-06：抽取規則升版只標記新抽資料**；預設增量不會單因 `enrich_version` 不同而改寫已完整 entry。
      如要重算舊版 entry，須明確使用 `--backfill-categories`。
 3. `scrape.yml` 將六份 allowlist JSON 以 parentless latest-only snapshot 原子發布到 `data` branch；30 日 artifact 另作短期備份。通知由獨立 `notify.yml` 排程載入同一快照並處理 Web Push，不屬於 scraper 工作流。
+
+### 總會電郵提示（2026-12-30 防火牆期間的補入路徑）
+
+2026-12-30 起 `scout.org.hk` 全站 Cloudflare 封鎖，CI 抽唔到總會列表（`cache.json` 停在 2026-12-12）。
+總會本身會寄「通告提示服務」電郵（`Circular Services`），電郵有通告名（連結文字）＋直連 PDF 網址，
+而電郵唔經總會網站、唔受 Cloudflare 影響。流程：
+
+```
+Gmail（總會通告電郵）
+   ↓  tools/hq_email_alert.gs（用戶 Google 帳戶，每 5 分鐘）
+Google Sheet（alerts：received_at／section／title／pdf_url）
+   ↓  CSV 匯出連結 → secrets.HQ_EMAIL_SHEET_CSV
+tools/ingest_email_notices.py（CI）→ cache.json ＋ enrich.json
+```
+
+* 抄到：標題、直連網址、電郵收到日、電郵分類標題；分類／標籤由 `extract_subscription_metadata` 按標題抽。
+* 抄唔到：`deadline`／`audience`／`fee`（要等 PDF 內容補抽）；電郵收到日唔係官網發出日。
+* 一律帶 `backfilled_at` ＋ `suppress_notifications: True`（唔發通知、唔上 Story），
+  `core.merge_reviewed_backfills` 重建 cache 時保留返；冪等（`www` 有無都當同一份）。
+* 每小時由 `hq-email-ingest.yml` 補入（冇新通告就唔 commit）；`scrape.yml` 同本機 `local_scrape.py`
+  每日亦各跑一次。未設定 secret 就靜靜略過。
+
+部署步驟、限制同檔案清單見 [`HQ_EMAIL_ALERT.md`](HQ_EMAIL_ALERT.md)。
 
 ### 本機補漏（`run-local-scrape.bat` + `run-local-scrape-logged.bat`）
 

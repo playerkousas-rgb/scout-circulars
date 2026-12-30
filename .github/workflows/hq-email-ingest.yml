@@ -1,0 +1,46 @@
+# ============================================================
+# 總會「通告提示服務」電郵 → cache.json / enrich.json（2026-12-30）
+#
+# 背景：2026-12-30 起 scout.org.hk 全站 Cloudflare 封鎖，每日 scrape.yml
+# 抽唔到總會列表（見 README／HQ_EMAIL_ALERT.md）。總會本身會寄通告電郵，
+# 電郵有通告名＋直連 PDF 網址；tools/hq_email_alert.gs 喺用戶 Google 帳戶
+# 抄落 Google Sheet，呢個 workflow 每小時讀一次 Sheet CSV 補入 cache/enrich。
+#
+# 冇改動就唔會 publish（data branch 唔會多出一堆空 commit）；有改動才 push。
+# 未設定 secrets.HQ_EMAIL_SHEET_CSV 時 ingest 靜靜略過，唔會影響其他 workflow。
+# 共用 scrape.yml 嘅 concurrency group：同每日抓取排隊執行，唔會互相踩。
+# ============================================================
+
+name: HQ email alert ingest
+
+on:
+  schedule:
+    - cron: "45 * * * *"  # 每小時 45 分 UTC = HKT 每小時 45 分
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: scout-circulars-scrape-and-push
+  cancel-in-progress: false
+
+jobs:
+  ingest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TZ: Asia/Hong_Kong
+      HQ_EMAIL_SHEET_CSV: ${{ secrets.HQ_EMAIL_SHEET_CSV }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Load latest complete data snapshot
+        run: python tools/data_snapshot.py load
+
+      # --publish：只有真的抄到新通告才 data_snapshot.publish()（冇改動就唔會 commit）
+      - name: Ingest HQ email alert notices
+        run: python tools/ingest_email_notices.py --publish
