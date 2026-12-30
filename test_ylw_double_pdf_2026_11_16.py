@@ -169,7 +169,9 @@ class YuenLongWestDoublePdfTests(unittest.TestCase):
         self.assertEqual(item["url"], self.YLW_GOOD_15)
         self.assertEqual(item["captured_date"], "2026-11-16")
         self.assertEqual(item["date"], "2026-11-16")
-        self.assertEqual(cache["notices"][0]["pdf_url"], self.YLW_GOOD_15)
+        # 2026-12-30：apply_notice_corrections 會注入 8 條總會 backfill，所以要按來源搵
+        notice = next(n for n in cache["notices"] if n.get("source_site") == "元朗西區")
+        self.assertEqual(notice["pdf_url"], self.YLW_GOOD_15)
 
         self.assertNotIn(self.YLW_BAD_15, enrich_map)
         repaired = enrich_map[self.YLW_GOOD_15]

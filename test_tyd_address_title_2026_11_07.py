@@ -158,7 +158,9 @@ class ReviewedTitleCorrectionTests(unittest.TestCase):
             self.assertEqual(enrich[url]["title"], LISTING_TITLE)
             self.assertEqual(enrich[url]["title_check"], "verified")
         for item in cache["data"]["青衣區"] + cache["notices"]:
-            self.assertEqual(item["title"], LISTING_TITLE)
+            # 2026-12-30：apply_notice_corrections 會注入 8 條總會 backfill，所以要只睇呢兩條
+            if (item.get("pdf_url") or item.get("url")) in (URL_NEW, URL_OLD):
+                self.assertEqual(item["title"], LISTING_TITLE)
 
         before = copy.deepcopy((cache, enrich))
         again = apply_corrections(enrich, cache)

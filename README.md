@@ -1,5 +1,18 @@
 # 香港童軍通告聚合器 v4/v5 骨架
 
+> **2026-12-30 總會 12 月漏 8 張離線補返（scout.org.hk 防火牆收緊）：**
+> scout.org.hk 防火牆收緊後，GitHub Actions（Azure）同本機 `curl` 出唔到網，
+> CI 由 2026-12-12 起再抽唔到總會通告；agent 線（`fetch_page`）反而入到。
+> 逐頁對數 12 月列表（6 頁 120 行）同 cache（113 條）之後，確認少咗 8 條
+> （6 張 PDF ＋ 2 張 xlsx 附件：27054、27040、27048、27033、27032、27041、
+> 26854、26970），逐條開過真檔核實，欄位照官網列表（發出日／截止／對象／分類）。
+> 補法跟壁峰區先例：一律帶 `backfilled_at` ＋ `suppress_notifications=True`
+> （`core.merge_reviewed_backfills` 保留；`notify`／`story_queue`／`pdf_story_queue`／
+> `pdf_post_queue` 全部跳過），日期照官網發出日唔係今日，冪等
+> （`MISSING_HQ_BACKFILLS`）。回歸：`test_notice_corrections.py::NoticeCorrections2026_12_30Tests`。
+> 另外記低：**月分頁唔可以當 census**（11 月列表 113 行 vs 庫 133 條；5 月 16 行 vs
+> 474 條；年列表 29 頁 ≈ 580 行 vs 庫 1,353 條），綠燈只代表「新頁有入」，唔代表齊全。
+
 > **2026-11-28 今日 3 張通告 2 張標題錯修復 + IG POST 整頁版：**
 > (1) 港島南區主通告被同區塊附件「家長同意書 及 報名表」偷標題——
 > `core.infer_listing_title` 曾經用 `container.select(title_selector)` 揀晒成個

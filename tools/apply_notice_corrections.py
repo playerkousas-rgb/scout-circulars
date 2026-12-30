@@ -18,6 +18,10 @@ pass. Run after scrape/enrich and before publishing data.
 2026-11-28 再加：還原今日（2026-11-29 快照）兩張寫錯標題嘅通告——港島南區主通告
 被同區塊附件「家長同意書 及 報名表」偷咗標題（core.py 已修唔偷隔壁連結）；
 深水埗東區正確列表標題被 PDF 信頭口號取代（enrich.py 已修逐字加倍比對＋口號擋）。
+2026-12-30 再加：scout.org.hk 防火牆收緊，CI 由 2026-12-12 起抽唔到總會通告；
+官網 2026 年 12 月列表有、cache 冇嘅 8 條（6 張 PDF ＋ 2 張 xlsx 附件）由 agent 線
+逐條開過真檔核實後離線補返（`MISSING_HQ_BACKFILLS`），一律帶 `backfilled_at` ＋
+`suppress_notifications=True`，冪等。
 所有修正都係冪等（每日跑一次都唔會重複寫／重複算）。
 """
 from __future__ import annotations
@@ -210,6 +214,99 @@ HISTORICAL_DATE_CORRECTIONS: dict[str, tuple[str, str, str]] = {
     "https://www.ylw-scout.org.hk/circular/activity07-2024.pdf": (
         "2024-10-08", "2026-11-16", "ylw-scout.org.hk WP post #867 發佈日 2024-10-08",
     ),
+}
+
+# 2026-12-30 用戶確認：scout.org.hk 防火牆收緊後，CI 由 2026-12-12 起再抽唔到總會通告。
+# 官網 2026 年 12 月列表（6 頁 120 行）逐頁對數，cache 少咗 8 條（6 張 PDF ＋ 2 張
+# 附件 xlsx）。呢 8 條全部由 agent 線（fetch_page）逐條開過真檔核實：標題／發出日／
+# 截止／對象／分類照官網列表欄位，PDF／xlsx 內容亦已對過（見每條 evidence）。
+# 補法跟壁峰區先例：一律帶 backfilled_at ＋ suppress_notifications=True，所以
+#   * core.merge_reviewed_backfills 喺 Supabase refresh 之後仍然保留（唔會被沖走）；
+#   * notify / story_queue / pdf_story_queue / pdf_post_queue 全部跳過（唔發推送、唔上 Story）；
+#   * 日期照官網發出日（唔係今日），前端時間窗照常遞減，記錄只增不減。
+# 冪等：cache 已有呢個 URL 就自動略過（例如將來 CI 恢復後真抽返）。
+# category 欄：官網列表「分類」欄對應嘅類別（政策／指引、行政 歸 announcement，因為
+# taxonomy 冇獨立政策類別）；有填就會蓋過標題規則，冇填就交返 extract_subscription_metadata。
+HQ_BACKFILL_DATE = "2026-12-30"
+MISSING_HQ_BACKFILLS: dict[str, dict[str, str]] = {
+    "https://scout.org.hk/uploads/tc/circulars/27054/%E7%B8%BD%E7%9B%A3%E4%BF%B1%E6%A8%82%E9%83%A82026%E5%B9%B412%E6%9C%88%E8%99%9F%E6%9C%83%E8%A8%8A.pdf": {
+        "title": "總監俱樂部2026年12月號會訊",
+        "date": "2026-12-22",
+        "deadline": "",
+        "audience": "成年成員、公眾",
+        "audience_evidence": "官網列表「對象」欄：成年成員,公眾（單位：總監俱樂部；分類：公布）",
+        "fee": "",
+        "evidence": "官網列表 22/12/2026、截止「--」、分類「公布」；PDF 內容＝2026 年 12 月號會訊（白浪園之夜回顧、挑竹籤專欄、大閘蟹餐單、年糕預訂），無截止日期",
+    },
+    "https://scout.org.hk/uploads/tc/circulars/27040/%E8%B3%BD%E9%A6%AC%E6%9C%83%E9%9D%92%E5%B9%B4%E9%A0%98%E8%A2%96%E7%8D%8E%E7%AB%A0%E8%A8%88%E5%8A%83%E7%AC%AC%E4%BA%8C%E6%9C%9F%EF%BC%9A%E5%95%9F%E5%8B%95%E7%A6%AE%E6%9A%A8%E5%90%8C%E6%A8%82%E6%97%A5.pdf": {
+        "title": "賽馬會青年領袖獎章計劃第二期:啟動禮暨同樂日",
+        "date": "2026-12-18",
+        "deadline": "2026-12-28",
+        "audience": "所有成員、公眾",
+        "audience_evidence": "官網列表「對象」欄：所有成員,公眾（單位：傳訊及公共事務署）；PDF 寫「青少年制服團體成員及其親屬以及公衆人士」",
+        "fee": "",
+        "evidence": "官網列表 18/12/2026、截止 28/12/2026、分類「活動／訓練」；PDF 內容：啟動禮 14:00／同樂日 15:30，香港童軍中心胡應湘宴會廳，網上報名日期 2027-01-10",
+    },
+    "https://scout.org.hk/uploads/tc/circulars/27048/%E3%80%8C%E6%80%A7%E7%BD%AA%E8%A1%8C%E5%AE%9A%E7%BD%AA%E7%B4%80%E9%8C%84%E6%9F%A5%E6%A0%B8%E3%80%8D%E5%B8%B8%E8%A6%8B%E5%95%8F%E9%A1%8C.pdf": {
+        "title": "「性罪行定罪紀錄查核」常見問題",
+        "date": "2026-12-15",
+        "deadline": "",
+        "audience": "領袖",
+        "audience_evidence": "官網列表「對象」欄：領袖（單位：政策通告；分類：政策／指引）；PDF 第 1 條：所有持有有效委任書的總監、領袖（包括教練員）及總會認為有需要之人士必須進行查核",
+        "fee": "",
+        "evidence": "官網列表 15/12/2026、截止「--」、分類「政策／指引」；PDF 係政策通告第 02/2026 號配套常見問題（9 條）：2026-04-01 起須查核、有效期 3 年、逾期委任終止",
+    },
+    "https://scout.org.hk/uploads/tc/circulars/27033/P16-26_Poster.pdf": {
+        "title": "香港童軍115周年 幼童軍度假營2026 齊迎2027跨年狂歡(Poster)",
+        "date": "2026-12-01",
+        "deadline": "",
+        "audience": "幼童軍、童軍、深資童軍、樂行童軍、成年成員",
+        "audience_evidence": "官網列表「對象」欄：幼童軍,童軍,深資童軍,樂行童軍,成年成員（單位：115周年慶祝活動）",
+        "fee": "",
+        "category": "activity",
+        "category_evidence": "官網列表分類：活動／訓練",
+        "evidence": "官網列表 01/12/2026、截止「--」、分類「活動／訓練」；PDF 係「齊迎2027跨年狂歡」宣傳海報（2026-12-31 21:30–翌日 00:15 啟航1331），即 27032 嘅其中一晚節目",
+    },
+    "https://scout.org.hk/uploads/tc/circulars/27032/P16-26.pdf": {
+        "title": "賽馬會青年領袖獎章計劃第二期 香港童軍115周年 幼童軍度假營2026–晚間特別節目",
+        "date": "2026-12-01",
+        "deadline": "2026-12-22",
+        "audience": "幼童軍、童軍、深資童軍、樂行童軍、成年成員",
+        "audience_evidence": "官網列表「對象」欄：幼童軍,童軍,深資童軍,樂行童軍,成年成員（單位：115周年慶祝活動）；PDF：8 歲或以上",
+        "fee": "全免",
+        "category": "activity",
+        "category_evidence": "官網列表分類：活動／訓練",
+        "evidence": "官網列表 01/12/2026、截止 22/12/2026、分類「活動／訓練」；PDF：幼童軍度假營 2026（2026-12-30 至 2027-01-02 啟航1331）三晚特別節目，每晚 100 人、費用全免",
+    },
+    "https://scout.org.hk/uploads/tc/circulars/27041/Bulletin_R36i6_L.pdf": {
+        "title": "九龍地域雙月刊第36卷第5期",
+        "date": "2026-12-01",
+        "deadline": "",
+        "audience": "所有成員、公眾",
+        "audience_evidence": "官網列表「對象」欄：所有成員,公眾（單位：九龍地域；分類：公布）",
+        "fee": "",
+        "evidence": "官網列表 01/12/2026、截止「--」、分類「公布」；PDF 內頁係「九龍地域雙月刊 第36卷 第6期」（2026年12月1日，檔名 Bulletin_R36i6_L.pdf）。官網列表標題誤寫第5期（同 10 月 26311 撞名），記錄照列表原文，唔改",
+    },
+    "https://scout.org.hk/uploads/tc/circulars/26854/Spec_cir_31-26_form_v.xlsx": {
+        "title": "全港專章考驗日報名表格(修訂)",
+        "date": "2026-12-01",
+        "deadline": "2026-12-30",
+        "audience": "幼童軍、童軍、深資童軍、樂行童軍、領袖",
+        "audience_evidence": "官網列表「對象」欄：幼童軍,童軍,深資童軍,樂行童軍,領袖（單位：新界東地域）",
+        "fee": "HK$50（參加）／HK$100（考章）",
+        "category": "activity",
+        "category_evidence": "官網列表分類：活動／訓練",
+        "evidence": "官網列表 01/12/2026、截止 30/12/2026、分類「活動／訓練」；xlsx 內容＝新界東地域「全港專章考驗日報名表格」（參加者 $50、考章者 $100，電郵 nterase@scout.org.hk）",
+    },
+    "https://scout.org.hk/uploads/tc/circulars/26970/Adm34-form.xlsx": {
+        "title": "2027年旅團獎勵計劃評分報告及評分表",
+        "date": "2026-12-01",
+        "deadline": "",
+        "audience": "領袖",
+        "audience_evidence": "官網列表「對象」欄：領袖（單位：東九龍地域；分類：行政）",
+        "fee": "",
+        "evidence": "官網列表 01/12/2026、截止「--」、分類「行政」；xlsx 內容＝東九龍地域「旅團獎勵計劃 評分報告 2027」（評選期 2026-01-01 至 2026-12-31）",
+    },
 }
 
 _DOUBLE_PDF_RE = re.compile(r"(?:\.pdf){2,}$", re.IGNORECASE)
@@ -510,6 +607,132 @@ def _rewrite_category_metadata(record: dict) -> None:
     record["subscription_catalog_version"] = metadata["catalog_version"]
 
 
+# 類別 ID → 中文標籤（subscription_tagging.CATEGORY_LABELS 嘅同一套對照）。
+_CATEGORY_LABELS = {
+    "training": "訓練",
+    "service": "服務",
+    "activity": "活動",
+    "competition": "比賽",
+    "announcement": "公布",
+}
+
+
+def _inject_missing_hq_backfills(cache: dict, enrich: dict) -> int:
+    """補回官網有、cache 冇嘅總會通告（2026-12-30 離線核實，冪等）。
+
+    兩份 cache 副本（`data["總會"]` ＋ `notices`）同一條 enrich entry 一齊寫，
+    欄位形狀照 `core.build_grouped_cache`；有改動就跟住重排 + 更新
+    `meta.total_notices`。冪等：cache 已有該 URL 就略過。
+    """
+    source = "總會"
+    data = cache.get("data")
+    if not isinstance(data, dict):
+        data = cache["data"] = {}
+    grouped = data.get(source)
+    if not isinstance(grouped, list):
+        grouped = data[source] = []
+    notices = cache.get("notices")
+    if not isinstance(notices, list):
+        notices = cache["notices"] = []
+
+    injected = 0
+    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    for url, spec in MISSING_HQ_BACKFILLS.items():
+        if _cache_item(cache, url):
+            continue
+        issue_date = spec["date"]
+        title = spec["title"]
+        audience = spec["audience"]
+        metadata = extract_subscription_metadata(title, "", audience, source=source)
+
+        # 官網列表「分類」欄明確寫咗類別就照用（標題規則估錯嘅時候以官網為準）
+        forced = (spec.get("category") or "").strip()
+        if forced and not any(c.get("id") == forced for c in metadata["categories"]):
+            evidence = [spec.get("category_evidence") or f"官網列表分類：{forced}"]
+            category = {"id": forced, "label": _CATEGORY_LABELS.get(forced, "公布"),
+                        "score": 3.0, "evidence": evidence}
+            if forced == "activity":
+                category["subtype"] = "other"
+            metadata["categories"] = [category]
+            tag_id = "activity:other" if forced == "activity" else f"category:{forced}"
+            kept_tags = {t for t in metadata["subscription_tags"] if not _is_category_tag(t)}
+            kept_details = {
+                d["id"]: d for d in metadata["subscription_tag_details"]
+                if isinstance(d, dict) and not _is_category_tag(d.get("id"))
+            }
+            kept_tags.add(tag_id)
+            kept_details[tag_id] = {
+                "id": tag_id,
+                "label": "其他活動" if forced == "activity" else f"所有{_CATEGORY_LABELS.get(forced, '公布')}",
+                "group": "活動" if forced == "activity" else _CATEGORY_LABELS.get(forced, "公布"),
+                "kind": "activity" if forced == "activity" else "category",
+                "evidence": evidence,
+            }
+            metadata["subscription_tags"] = sorted(kept_tags)
+            metadata["subscription_tag_details"] = [kept_details[k] for k in sorted(kept_details)]
+
+        grouped.append({
+            "title": title,
+            "url": url,
+            "pdf_url": url,
+            "date": issue_date,
+            "captured_date": issue_date,
+            "source_site": source,
+            "region": source,
+            "published_date": issue_date,
+            "backfilled_at": HQ_BACKFILL_DATE,
+            "suppress_notifications": True,
+        })
+        notices.append({
+            "source_site": source,
+            "region": source,
+            "pdf_url": url,
+            "title": title,
+            "captured_date": issue_date,
+            "published_date": issue_date,
+            "backfilled_at": HQ_BACKFILL_DATE,
+            "suppress_notifications": True,
+        })
+        enrich[url] = {
+            "source": source,
+            "title": title,
+            "deadline": spec["deadline"],
+            "audience": audience,
+            "audience_evidence": spec["audience_evidence"],
+            "fee": spec["fee"],
+            "categories": metadata["categories"],
+            "branch_tags": metadata["branch_tags"],
+            "subscription_tags": metadata["subscription_tags"],
+            "subscription_tag_details": metadata["subscription_tag_details"],
+            "subscription_catalog_version": metadata["catalog_version"],
+            "method": "site-listing",
+            "error": "",
+            "title_check": "verified",
+            "published_date": issue_date,
+            "reviewed_at": HQ_BACKFILL_DATE,
+            "date_evidence": spec["evidence"],
+            "evidence_url": url,
+            "enriched_at": now,
+            "enrich_version": ENRICH_VERSION,
+            "notice_correction": REVIEW_LABEL,
+        }
+        injected += 1
+
+    if injected:
+        grouped.sort(
+            key=lambda x: ((x.get("date") or x.get("captured_date") or ""), x.get("title") or ""),
+            reverse=True,
+        )
+        notices.sort(
+            key=lambda x: ((x.get("captured_date") or ""), x.get("source_site") or "", x.get("title") or ""),
+            reverse=True,
+        )
+        meta = cache.get("meta")
+        if isinstance(meta, dict) and "total_notices" in meta:
+            meta["total_notices"] = len(notices)
+    return injected
+
+
 def apply_corrections(enrich: dict, cache: dict | None = None) -> dict[str, int]:
     """Mutate notice metadata in place; leave notice inventory intact.
 
@@ -522,6 +745,7 @@ def apply_corrections(enrich: dict, cache: dict | None = None) -> dict[str, int]
     migrated_urls = 0
     repaired_pdfs = 0
     redated_notices = 0
+    backfilled_hq = 0
 
     # 0) 修正錯位 `.pdf.pdf` 連結（cache 兩份副本 + enrich 同步，保留原入庫日）
     if cache:
@@ -643,6 +867,9 @@ def apply_corrections(enrich: dict, cache: dict | None = None) -> dict[str, int]
             }
             repaired_pdfs += 1
 
+        # 6) 補回 2026-12 月官網有、cache 冇嘅總會通告（2026-12-30 離線核實，共 8 條）
+        backfilled_hq = _inject_missing_hq_backfills(cache, enrich)
+
     summary = {"corrected_categories": corrected}
     if restored_titles:
         summary["restored_titles"] = restored_titles
@@ -654,6 +881,8 @@ def apply_corrections(enrich: dict, cache: dict | None = None) -> dict[str, int]
         summary["repaired_pdfs"] = repaired_pdfs
     if redated_notices:
         summary["redated_notices"] = redated_notices
+    if backfilled_hq:
+        summary["backfilled_missing_hq"] = backfilled_hq
     return summary
 
 
